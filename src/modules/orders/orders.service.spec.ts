@@ -831,6 +831,272 @@ describe('OrdersService', () => {
     });
   });
 
+  describe('huỷ đơn và giao thất bại với transaction (replica set)', () => {
+    const SESSION = { id: 'session' };
+    const openOrder = {
+      _id: ORDER_ID,
+      user: USER_ID,
+      status: OrderStatus.PENDING,
+      paymentStatus: PaymentStatus.UNPAID,
+      items: [{ product: PRODUCT_ID, quantity: 2 }],
+      coupon: COUPON_ID,
+    };
+    let connection: any;
+    let txService: OrdersService;
+    // Thứ tự các sự kiện để kiểm tra thông báo chỉ gửi sau khi transaction xong
+    let events: string[];
+
+    beforeEach(async () => {
+      events = [];
+      orderModel.exists = vi.fn();
+      orderModel.collection = { name: 'orders' };
+      paymentModel.findOneAndUpdate = vi.fn();
+      paymentModel.aggregate = vi
+        .fn()
+        .mockResolvedValue([{ _id: 'pay-1', orderId: ORDER_ID }]);
+      paymentModel.updateOne.mockResolvedValue({ modifiedCount: 1 });
+      notificationsService.notifyAdminsDeliveryFailedRefund = vi
+        .fn()
+        .mockResolvedValue(undefined);
+      notificationsService.notifyOrderStatus.mockImplementation(async () => {
+        events.push('notify');
+      });
+
+      connection = {
+        db: {
+          admin: () => ({
+            command: vi.fn().mockResolvedValue({ setName: 'rs0' }),
+          }),
+        },
+        transaction: vi.fn(async (fn: (session: unknown) => unknown) => {
+          events.push('begin');
+          const result = await fn(SESSION);
+          events.push('commit');
+          return result;
+        }),
+      };
+      txService = new OrdersService(
+        orderModel,
+        productModel,
+        couponModel,
+        paymentModel,
+        variantModel,
+        cartModel,
+        {} as any,
+        paymentsService,
+        notificationsService,
+        connection,
+      );
+      await txService.onModuleInit();
+    });
+
+    describe('cancel', () => {
+      beforeEach(() => {
+        orderModel.findById.mockResolvedValue(openOrder);
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          ...openOrder,
+          status: OrderStatus.CANCELLED,
+        });
+      });
+
+      it('đổi trạng thái, vô hiệu hoá payment, hoàn kho và coupon trong cùng một session', async () => {
+        await txService.cancel(USER_ID, UserRole.USER, ORDER_ID);
+
+        expect(connection.transaction).toHaveBeenCalledOnce();
+        expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
+          expect.anything(),
+          { status: OrderStatus.CANCELLED },
+          { returnDocument: 'after', session: SESSION },
+        );
+        expect(paymentModel.updateOne).toHaveBeenCalledWith(
+          expect.anything(),
+          { status: PaymentTransactionStatus.EXPIRED },
+          { session: SESSION },
+        );
+        expect(productModel.findByIdAndUpdate).toHaveBeenCalledWith(
+          PRODUCT_ID,
+          { $inc: { stock: 2, soldCount: -2 } },
+          { session: SESSION },
+        );
+        expect(couponModel.findByIdAndUpdate).toHaveBeenCalledWith(
+          COUPON_ID,
+          { $inc: { usedCount: -1 } },
+          { session: SESSION },
+        );
+      });
+
+      it('chỉ báo khách sau khi transaction đã commit', async () => {
+        await txService.cancel(USER_ID, UserRole.USER, ORDER_ID);
+
+        expect(events).toEqual(['begin', 'commit', 'notify']);
+      });
+
+      it('hoàn kho lỗi thì để lỗi nổi lên để transaction huỷ, không báo khách', async () => {
+        productModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          txService.cancel(USER_ID, UserRole.USER, ORDER_ID),
+        ).rejects.toThrow('db down');
+
+        expect(events).not.toContain('commit');
+        expect(events).not.toContain('notify');
+        // Không nuốt lỗi rồi đi tiếp sang coupon
+        expect(couponModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      });
+
+      it('hoàn coupon lỗi thì cũng để transaction huỷ', async () => {
+        couponModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          txService.cancel(USER_ID, UserRole.USER, ORDER_ID),
+        ).rejects.toThrow('db down');
+
+        expect(events).not.toContain('commit');
+        expect(events).not.toContain('notify');
+      });
+
+      it('thua request khác thì không hoàn kho và không báo khách', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue(null);
+
+        await expect(
+          txService.cancel(USER_ID, UserRole.USER, ORDER_ID),
+        ).rejects.toThrow(BadRequestException);
+
+        expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+        expect(events).not.toContain('notify');
+      });
+    });
+
+    describe('cancelExpiredUnpaidOrders', () => {
+      const now = new Date('2026-12-07T10:00:00.000Z');
+
+      it('khoá payment và huỷ đơn trong cùng một transaction', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          ...openOrder,
+          status: OrderStatus.CANCELLED,
+        });
+
+        const count = await txService.cancelExpiredUnpaidOrders(now);
+
+        expect(count).toBe(1);
+        expect(connection.transaction).toHaveBeenCalledOnce();
+        // Lần đầu là khoá payment, lần sau là vô hiệu hoá payment khi huỷ
+        expect(paymentModel.updateOne.mock.calls[0][2]).toEqual({
+          session: SESSION,
+        });
+        expect(events).toEqual(['begin', 'commit', 'notify']);
+      });
+
+      it('khách vừa thanh toán lại thì giữ đơn, không đụng đến đơn hay kho', async () => {
+        paymentModel.updateOne.mockResolvedValue({ modifiedCount: 0 });
+
+        const count = await txService.cancelExpiredUnpaidOrders(now);
+
+        expect(count).toBe(0);
+        expect(orderModel.findOneAndUpdate).not.toHaveBeenCalled();
+        expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      });
+
+      it('hoàn kho lỗi thì payment không bị đánh dấu EXPIRED (transaction huỷ) và đơn được quét lại', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          ...openOrder,
+          status: OrderStatus.CANCELLED,
+        });
+        productModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
+
+        const count = await txService.cancelExpiredUnpaidOrders(now);
+
+        expect(count).toBe(0);
+        expect(events).not.toContain('commit');
+        expect(events).not.toContain('notify');
+      });
+    });
+
+    describe('markDeliveryFailed', () => {
+      const failedOrder = {
+        ...openOrder,
+        orderCode: 'ORD-1',
+        status: OrderStatus.DELIVERY_FAILED,
+        total: 120000,
+      };
+
+      it('đổi trạng thái, vô hiệu hoá payment, hoàn kho và coupon trong cùng một session', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue(failedOrder);
+
+        await txService.markDeliveryFailed(UserRole.ADMIN, ORDER_ID);
+
+        expect(connection.transaction).toHaveBeenCalledOnce();
+        expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
+          { _id: ORDER_ID, status: OrderStatus.SHIPPING },
+          { status: OrderStatus.DELIVERY_FAILED },
+          { returnDocument: 'after', session: SESSION },
+        );
+        expect(paymentModel.updateOne).toHaveBeenCalledWith(
+          expect.anything(),
+          { status: PaymentTransactionStatus.EXPIRED },
+          { session: SESSION },
+        );
+        expect(productModel.findByIdAndUpdate).toHaveBeenCalledWith(
+          PRODUCT_ID,
+          { $inc: { stock: 2, soldCount: -2 } },
+          { session: SESSION },
+        );
+        expect(couponModel.findByIdAndUpdate).toHaveBeenCalledWith(
+          COUPON_ID,
+          { $inc: { usedCount: -1 } },
+          { session: SESSION },
+        );
+        expect(events).toEqual(['begin', 'commit', 'notify']);
+      });
+
+      it('đơn đã thanh toán: gắn cờ hoàn tiền thủ công trong session, báo admin sau commit', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          ...failedOrder,
+          paymentStatus: PaymentStatus.PAID,
+        });
+        paymentModel.findOneAndUpdate.mockResolvedValue({
+          transactionId: 'TXN-1',
+        });
+
+        await txService.markDeliveryFailed(UserRole.ADMIN, ORDER_ID);
+
+        expect(paymentModel.findOneAndUpdate).toHaveBeenCalledWith(
+          paymentOrderFilter(ORDER_ID),
+          { requiresManualRefund: true },
+          { returnDocument: 'after', session: SESSION },
+        );
+        expect(
+          notificationsService.notifyAdminsDeliveryFailedRefund,
+        ).toHaveBeenCalledWith('ORD-1', 120000, 'TXN-1');
+        expect(events).toEqual(['begin', 'commit', 'notify']);
+      });
+
+      it('hoàn kho lỗi thì để transaction huỷ, không báo ai', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue(failedOrder);
+        productModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          txService.markDeliveryFailed(UserRole.ADMIN, ORDER_ID),
+        ).rejects.toThrow('db down');
+
+        expect(events).not.toContain('commit');
+        expect(events).not.toContain('notify');
+      });
+
+      it('đơn không còn đang giao thì ném lỗi và không hoàn kho', async () => {
+        orderModel.findOneAndUpdate.mockResolvedValue(null);
+        orderModel.exists.mockResolvedValue({ _id: ORDER_ID });
+
+        await expect(
+          txService.markDeliveryFailed(UserRole.ADMIN, ORDER_ID),
+        ).rejects.toThrow(BadRequestException);
+
+        expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+        expect(events).not.toContain('notify');
+      });
+    });
+  });
+
   describe('update paymentStatus (COD)', () => {
     beforeEach(() => {
       orderModel.findById.mockResolvedValue({

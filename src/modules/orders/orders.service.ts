@@ -17,7 +17,7 @@ import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import { validateObjectIdHelper } from '../../helpers/utils.js';
-import { restockItem } from '../../helpers/product-stock.js';
+import { restockItem, sessionArgs } from '../../helpers/product-stock.js';
 
 // select: false chỉ áp dụng cho query; đơn vừa tạo trả về cho khách phải tự bỏ giá vốn
 const hideItemCosts = (order: OrderDocument) => {
@@ -204,8 +204,25 @@ export class OrdersService implements OnModuleInit {
   }
 
   /**
-   * Hoàn kho + hoàn lượt dùng coupon. Không throw để không che lỗi gốc
-   * của caller; lỗi hoàn tác chỉ được log lại để xử lý thủ công.
+   * Chạy `work` trong transaction nếu MongoDB hỗ trợ, ngược lại chạy thẳng.
+   * Transaction có thể chạy lại `work` khi gặp xung đột ghi, nên `work` chỉ
+   * được ghi vào database (qua session) và không gửi thông báo hay gọi dịch vụ
+   * ngoài; việc đó làm sau khi hàm này trả về.
+   */
+  private runInTransaction<T>(
+    work: (session?: ClientSession) => Promise<T>,
+  ): Promise<T> {
+    return this.connection && this.transactionsSupported
+      ? this.connection.transaction((session) => work(session))
+      : work();
+  }
+
+  /**
+   * Hoàn kho + hoàn lượt dùng coupon.
+   * - Không có session: không throw để không che lỗi gốc của caller; lỗi hoàn
+   *   tác chỉ được log lại để xử lý thủ công.
+   * - Có session: để lỗi nổi lên, vì transaction phải huỷ toàn bộ chứ không
+   *   được commit khi mới hoàn kho được một phần.
    */
   private async restoreStockAndCoupon(
     stockChanges: Array<{
@@ -214,6 +231,7 @@ export class OrdersService implements OnModuleInit {
       quantity: number;
     }>,
     couponId?: string,
+    session?: ClientSession,
   ) {
     for (const { productId, variantId, quantity } of stockChanges) {
       try {
@@ -223,8 +241,10 @@ export class OrdersService implements OnModuleInit {
           productId,
           variantId,
           quantity,
+          session,
         );
       } catch (error) {
+        if (session) throw error;
         this.logger.error(
           `Không hoàn được kho cho sản phẩm ${productId} (+${quantity})`,
           error instanceof Error ? error.stack : String(error),
@@ -234,10 +254,13 @@ export class OrdersService implements OnModuleInit {
 
     if (couponId) {
       try {
-        await this.couponModel.findByIdAndUpdate(couponId, {
-          $inc: { usedCount: -1 },
-        });
+        await this.couponModel.findByIdAndUpdate(
+          couponId,
+          { $inc: { usedCount: -1 } },
+          ...sessionArgs(session),
+        );
       } catch (error) {
+        if (session) throw error;
         this.logger.error(
           `Không hoàn được lượt dùng coupon ${couponId}`,
           error instanceof Error ? error.stack : String(error),
@@ -946,37 +969,53 @@ export class OrdersService implements OnModuleInit {
    * Chuyển trạng thái nguyên tử: 2 request huỷ cùng lúc (hoặc huỷ cùng lúc với
    * IPN ghi PAID) thì chỉ 1 request thắng, tránh hoàn kho 2 lần.
    * Trả null khi đơn không còn khớp điều kiện.
+   *
+   * Có transaction thì đổi trạng thái, vô hiệu hoá payment và hoàn kho/coupon
+   * thành một khối: process chết giữa chừng không để lại đơn đã huỷ mà kho
+   * chưa hoàn. Thông báo gửi sau khi commit. `claim` chạy đầu khối, trả false
+   * thì dừng và không đụng đến đơn.
    */
-  private async cancelUnpaidOrder(filter: Record<string, unknown>) {
-    const cancelled = await this.orderModel.findOneAndUpdate(
-      { ...filter, paymentStatus: PaymentStatus.UNPAID },
-      { status: OrderStatus.CANCELLED },
-      { returnDocument: 'after' },
-    );
-    if (!cancelled) return null;
+  private async cancelUnpaidOrder(
+    filter: Record<string, unknown>,
+    claim?: (session?: ClientSession) => Promise<boolean>,
+  ) {
+    const cancelled = await this.runInTransaction(async (session) => {
+      if (claim && !(await claim(session))) return null;
 
-    // Vô hiệu hoá giao dịch đang chờ để không cấp thêm link thanh toán cho đơn đã huỷ
-    await this.paymentModel.updateOne(
-      {
-        ...paymentOrderFilter(cancelled._id),
-        status: {
-          $in: [
-            PaymentTransactionStatus.PENDING,
-            PaymentTransactionStatus.FAILED,
-          ],
+      const order = await this.orderModel.findOneAndUpdate(
+        { ...filter, paymentStatus: PaymentStatus.UNPAID },
+        { status: OrderStatus.CANCELLED },
+        { returnDocument: 'after', session },
+      );
+      if (!order) return null;
+
+      // Vô hiệu hoá giao dịch đang chờ để không cấp thêm link thanh toán cho đơn đã huỷ
+      await this.paymentModel.updateOne(
+        {
+          ...paymentOrderFilter(order._id),
+          status: {
+            $in: [
+              PaymentTransactionStatus.PENDING,
+              PaymentTransactionStatus.FAILED,
+            ],
+          },
         },
-      },
-      { status: PaymentTransactionStatus.EXPIRED },
-    );
+        { status: PaymentTransactionStatus.EXPIRED },
+        ...sessionArgs(session),
+      );
 
-    await this.restoreStockAndCoupon(
-      cancelled.items.map((item) => ({
-        productId: item.product.toString(),
-        variantId: item.variant?.toString(),
-        quantity: item.quantity,
-      })),
-      cancelled.coupon?.toString(),
-    );
+      await this.restoreStockAndCoupon(
+        order.items.map((item) => ({
+          productId: item.product.toString(),
+          variantId: item.variant?.toString(),
+          quantity: item.quantity,
+        })),
+        order.coupon?.toString(),
+        session,
+      );
+      return order;
+    });
+    if (!cancelled) return null;
 
     await this.notificationsService.notifyOrderStatus(cancelled);
     return cancelled;
@@ -1039,17 +1078,20 @@ export class OrdersService implements OnModuleInit {
     for (const { _id, orderId } of candidates) {
       try {
         // Khoá payment trước: khách vừa bấm thanh toán lại (retry gia hạn
-        // expiresAt) thì điều kiện không còn khớp và đơn được giữ nguyên
-        const claimed = await this.paymentModel.updateOne(
-          { _id, ...expiredFilter },
-          { status: PaymentTransactionStatus.EXPIRED },
+        // expiresAt) thì điều kiện không còn khớp và đơn được giữ nguyên.
+        // Khoá và huỷ nằm cùng một transaction nên không còn tình trạng
+        // payment đã EXPIRED mà đơn vẫn mở và không được quét lại
+        const cancelled = await this.cancelUnpaidOrder(
+          { _id: orderId, status: OrderStatus.PENDING },
+          async (session) => {
+            const claimed = await this.paymentModel.updateOne(
+              { _id, ...expiredFilter },
+              { status: PaymentTransactionStatus.EXPIRED },
+              ...sessionArgs(session),
+            );
+            return claimed.modifiedCount > 0;
+          },
         );
-        if (claimed.modifiedCount === 0) continue;
-
-        const cancelled = await this.cancelUnpaidOrder({
-          _id: orderId,
-          status: OrderStatus.PENDING,
-        });
         if (cancelled) cancelledCount++;
       } catch (error) {
         // Một đơn lỗi không chặn các đơn còn lại; lần chạy sau sẽ thử lại
@@ -1073,59 +1115,72 @@ export class OrdersService implements OnModuleInit {
 
     // Chuyển trạng thái nguyên tử: 2 request cùng lúc chỉ 1 request thắng,
     // tránh hoàn kho 2 lần. IPN chỉ ghi PAID khi đơn chưa đóng, nên paymentStatus
-    // đọc được ở đây là trạng thái cuối cùng của đơn
-    const failed = await this.orderModel.findOneAndUpdate(
-      { _id, status: OrderStatus.SHIPPING },
-      { status: OrderStatus.DELIVERY_FAILED },
-      { returnDocument: 'after' },
+    // đọc được ở đây là trạng thái cuối cùng của đơn.
+    // Có transaction thì đổi trạng thái, cập nhật payment và hoàn kho/coupon
+    // là một khối; thông báo gửi sau khi commit
+    const { failed, refundTransactionId } = await this.runInTransaction(
+      async (session) => {
+        const order = await this.orderModel.findOneAndUpdate(
+          { _id, status: OrderStatus.SHIPPING },
+          { status: OrderStatus.DELIVERY_FAILED },
+          { returnDocument: 'after', session },
+        );
+
+        if (!order) {
+          const exists = await this.orderModel.exists({ _id });
+          if (!exists) {
+            throw new NotFoundException('Không tìm thấy đơn hàng');
+          }
+          throw new BadRequestException(
+            'Chỉ đánh dấu giao thất bại cho đơn đang giao. Vui lòng tải lại',
+          );
+        }
+
+        let transactionId: string | undefined;
+        if (order.paymentStatus === PaymentStatus.PAID) {
+          const payment = await this.paymentModel.findOneAndUpdate(
+            paymentOrderFilter(order._id),
+            { requiresManualRefund: true },
+            { returnDocument: 'after', session },
+          );
+          transactionId = payment?.transactionId;
+        } else {
+          // Vô hiệu hoá giao dịch đang chờ để không cấp thêm link thanh toán
+          await this.paymentModel.updateOne(
+            {
+              ...paymentOrderFilter(order._id),
+              status: {
+                $in: [
+                  PaymentTransactionStatus.PENDING,
+                  PaymentTransactionStatus.FAILED,
+                ],
+              },
+            },
+            { status: PaymentTransactionStatus.EXPIRED },
+            ...sessionArgs(session),
+          );
+        }
+
+        await this.restoreStockAndCoupon(
+          order.items.map((item) => ({
+            productId: item.product.toString(),
+            variantId: item.variant?.toString(),
+            quantity: item.quantity,
+          })),
+          order.coupon?.toString(),
+          session,
+        );
+        return { failed: order, refundTransactionId: transactionId };
+      },
     );
 
-    if (!failed) {
-      const exists = await this.orderModel.exists({ _id });
-      if (!exists) {
-        throw new NotFoundException('Không tìm thấy đơn hàng');
-      }
-      throw new BadRequestException(
-        'Chỉ đánh dấu giao thất bại cho đơn đang giao. Vui lòng tải lại',
-      );
-    }
-
     if (failed.paymentStatus === PaymentStatus.PAID) {
-      const payment = await this.paymentModel.findOneAndUpdate(
-        paymentOrderFilter(failed._id),
-        { requiresManualRefund: true },
-        { returnDocument: 'after' },
-      );
       await this.notificationsService.notifyAdminsDeliveryFailedRefund(
         failed.orderCode,
         failed.total,
-        payment?.transactionId,
-      );
-    } else {
-      // Vô hiệu hoá giao dịch đang chờ để không cấp thêm link thanh toán
-      await this.paymentModel.updateOne(
-        {
-          ...paymentOrderFilter(failed._id),
-          status: {
-            $in: [
-              PaymentTransactionStatus.PENDING,
-              PaymentTransactionStatus.FAILED,
-            ],
-          },
-        },
-        { status: PaymentTransactionStatus.EXPIRED },
+        refundTransactionId,
       );
     }
-
-    await this.restoreStockAndCoupon(
-      failed.items.map((item) => ({
-        productId: item.product.toString(),
-        variantId: item.variant?.toString(),
-        quantity: item.quantity,
-      })),
-      failed.coupon?.toString(),
-    );
-
     await this.notificationsService.notifyOrderStatus(failed);
 
     return { message: 'Đã đánh dấu đơn giao không thành công', order: failed };

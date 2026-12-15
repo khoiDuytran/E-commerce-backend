@@ -1,4 +1,4 @@
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 import type { ProductDocument } from '../modules/products/schemas/product.schema.js';
 import type { ProductVariantDocument } from '../modules/product-variants/schemas/product-variant.schema.js';
 
@@ -35,26 +35,36 @@ export const syncProductStockFromVariants = async (
  * Biến thể: cộng ở biến thể, và cộng vào tổng của sản phẩm nếu biến thể đang bật
  * (biến thể tắt hoặc đã xoá không nằm trong tổng). soldCount luôn ở sản phẩm.
  */
+/** Tuỳ chọn session; không có thì không thêm đối số để lời gọi giữ nguyên như cũ */
+export const sessionArgs = (
+  session?: ClientSession,
+): [{ session: ClientSession }] | [] => (session ? [{ session }] : []);
+
 export const restockItem = async (
   productModel: Model<ProductDocument>,
   variantModel: Model<ProductVariantDocument>,
   productId: string | Types.ObjectId,
   variantId: string | Types.ObjectId | undefined | null,
   quantity: number,
+  session?: ClientSession,
 ) => {
   let addToProduct = !variantId;
   if (variantId) {
     const variant = await variantModel.findByIdAndUpdate(
       variantId,
       { $inc: { stock: quantity } },
-      { returnDocument: 'after' },
+      { returnDocument: 'after', ...(session ? { session } : {}) },
     );
     addToProduct = !!variant?.isActive;
   }
-  await productModel.findByIdAndUpdate(productId, {
-    $inc: {
-      ...(addToProduct ? { stock: quantity } : {}),
-      soldCount: -quantity,
+  await productModel.findByIdAndUpdate(
+    productId,
+    {
+      $inc: {
+        ...(addToProduct ? { stock: quantity } : {}),
+        soldCount: -quantity,
+      },
     },
-  });
+    ...sessionArgs(session),
+  );
 };
