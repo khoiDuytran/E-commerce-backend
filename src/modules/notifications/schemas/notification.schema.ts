@@ -7,7 +7,17 @@ export type NotificationDocument = HydratedDocument<Notification>;
 // Thông báo cũ hơn 90 ngày được MongoDB tự xoá
 export const NOTIFICATION_TTL_SECONDS = 90 * 24 * 60 * 60;
 
-@Schema({ timestamps: true })
+/**
+ * Ghi thông báo không chờ MongoDB fsync journal xuống đĩa: mỗi đơn hàng tạo
+ * nhiều thông báo, và chờ journal là nút cổ chai khi tải cao (đã đo). Journal
+ * vẫn được flush định kỳ (~100ms); mongod sập trong khoảng đó thì có thể mất
+ * vài thông báo vừa tạo, chấp nhận được vì đây không phải dữ liệu nghiệp vụ.
+ */
+export const NOTIFICATION_WRITE_CONCERN = { w: 1, j: false } as const;
+
+// writeConcern ở schema áp dụng cho update/delete. Mongoose 9 KHÔNG áp dụng nó
+// cho insertMany (đã kiểm tra), nên insertMany phải truyền option riêng
+@Schema({ timestamps: true, writeConcern: NOTIFICATION_WRITE_CONCERN })
 export class Notification {
   @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   user: Types.ObjectId;

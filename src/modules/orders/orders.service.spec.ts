@@ -7,7 +7,7 @@ import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import { UserRole } from '../../common/enums/user-role.enum.js';
 import { paymentOrderFilter } from '../payments/schemas/payment.schema.js';
-import { OrdersService } from './orders.service.js';
+import { OrdersService, PAYMENT_EXPIRY_GRACE_MS } from './orders.service.js';
 
 const USER_ID = '507f1f77bcf86cd799439011';
 const ORDER_ID = '507f1f77bcf86cd799439012';
@@ -50,12 +50,17 @@ describe('OrdersService', () => {
       findOneAndUpdate: vi.fn(),
       findByIdAndUpdate: vi.fn(),
       findByIdAndDelete: vi.fn(),
-      // Giả lập document: toObject không liệt kê để so sánh bằng nhau như object thường
-      create: vi.fn(async (data) => {
-        const doc = { ...data, _id: ORDER_ID };
-        Object.defineProperty(doc, 'toObject', { value: () => ({ ...doc }) });
-        return doc;
-      }),
+      // Giả lập document: toObject không liệt kê để so sánh bằng nhau như object thường.
+      // Service gọi create([doc], { session }) nên nhận và trả về mảng
+      create: vi.fn(async (docs: Record<string, unknown>[]) =>
+        docs.map((data) => {
+          const doc = { ...data, _id: ORDER_ID };
+          Object.defineProperty(doc, 'toObject', {
+            value: () => ({ ...doc }),
+          });
+          return doc;
+        }),
+      ),
     };
     productModel = {
       findById: vi.fn().mockResolvedValue({
@@ -136,7 +141,24 @@ describe('OrdersService', () => {
         order.orderCode,
         order.total,
         PaymentMethod.COD,
+        undefined,
       );
+    });
+
+    it('trả response không chờ thông báo, thông báo lỗi không làm hỏng đơn', async () => {
+      // Thông báo treo mãi và một thông báo lỗi: đơn vẫn tạo xong
+      notificationsService.notifyOrderStatus.mockReturnValue(
+        new Promise(() => {}),
+      );
+      notificationsService.notifyAdminsNewOrder.mockRejectedValue(
+        new Error('socket down'),
+      );
+
+      const result = await service.create(USER_ID, createDto());
+
+      expect(result.message).toBe('Tạo đơn hàng thành công');
+      expect(orderModel.findByIdAndDelete).not.toHaveBeenCalled();
+      expect(notificationsService.notifyOrderStatus).toHaveBeenCalledOnce();
     });
 
     it('notifies admins about the new order', async () => {
@@ -222,7 +244,7 @@ describe('OrdersService', () => {
         expect(variantModel.findOneAndUpdate).toHaveBeenCalledWith(
           { _id: VARIANT_ID, product: PRODUCT_ID, stock: { $gte: 2 } },
           { $inc: { stock: -2 } },
-          { returnDocument: 'after' },
+          { returnDocument: 'after', session: undefined },
         );
         // Không trừ có điều kiện ở sản phẩm: kho thật nằm ở biến thể
         expect(productModel.findOneAndUpdate).not.toHaveBeenCalled();
@@ -231,6 +253,7 @@ describe('OrdersService', () => {
           {
             $inc: { soldCount: 2, stock: -2 },
           },
+          { session: undefined },
         );
       });
 
@@ -264,8 +287,142 @@ describe('OrdersService', () => {
       });
     });
 
+    describe('với transaction (replica set)', () => {
+      const SESSION = { id: 'session' };
+      let connection: any;
+
+      const serviceWith = async (hello: Record<string, unknown>) => {
+        connection = {
+          db: { admin: () => ({ command: vi.fn().mockResolvedValue(hello) }) },
+          // Giả lập Connection.transaction: chạy callback với session
+          transaction: vi.fn(async (fn: (session: unknown) => unknown) =>
+            fn(SESSION),
+          ),
+        };
+        const txService = new OrdersService(
+          orderModel,
+          productModel,
+          couponModel,
+          paymentModel,
+          variantModel,
+          cartModel,
+          {} as any,
+          paymentsService,
+          notificationsService,
+          connection,
+        );
+        await txService.onModuleInit();
+        return txService;
+      };
+
+      it('ghi kho, coupon, order và payment trong cùng một session', async () => {
+        couponModel.findOne.mockResolvedValue({
+          discountType: DiscountType.FIXED,
+          discountValue: 1000,
+        });
+        const txService = await serviceWith({ setName: 'rs0' });
+
+        await txService.create(USER_ID, createDto({ coupon: COUPON_ID }));
+
+        expect(connection.transaction).toHaveBeenCalledOnce();
+        // Sản phẩm không có biến thể: trừ kho và tăng soldCount trong một lệnh
+        expect(productModel.findOneAndUpdate).toHaveBeenCalledWith(
+          { _id: PRODUCT_ID, stock: { $gte: 1 } },
+          { $inc: { stock: -1, soldCount: 1 } },
+          { returnDocument: 'after', session: SESSION },
+        );
+        expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+        expect(couponModel.findOneAndUpdate).toHaveBeenCalledWith(
+          expect.objectContaining({ _id: COUPON_ID }),
+          { $inc: { usedCount: 1 } },
+          { returnDocument: 'after', session: SESSION },
+        );
+        expect(orderModel.create).toHaveBeenCalledWith(expect.any(Array), {
+          session: SESSION,
+        });
+        expect(paymentsService.createForOrder).toHaveBeenCalledWith(
+          USER_ID,
+          ORDER_ID,
+          expect.any(String),
+          expect.any(Number),
+          PaymentMethod.VNPAY,
+          SESSION,
+        );
+      });
+
+      it('hết hàng thì dừng trước khi tạo order, không tự hoàn kho hay coupon', async () => {
+        productModel.findOneAndUpdate.mockResolvedValue(null);
+        const txService = await serviceWith({ setName: 'rs0' });
+
+        await expect(txService.create(USER_ID, createDto())).rejects.toThrow(
+          BadRequestException,
+        );
+
+        expect(orderModel.create).not.toHaveBeenCalled();
+        expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+        expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+      });
+
+      it('payment lỗi thì để transaction huỷ, không tự xoá đơn hay hoàn kho (tránh cộng kho 2 lần)', async () => {
+        paymentsService.createForOrder.mockRejectedValue(new Error('boom'));
+        const txService = await serviceWith({ setName: 'rs0' });
+
+        await expect(txService.create(USER_ID, createDto())).rejects.toThrow(
+          'boom',
+        );
+
+        expect(orderModel.findByIdAndDelete).not.toHaveBeenCalled();
+        // Không có lần cộng kho lại thủ công
+        expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+        expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+      });
+
+      it('trừ kho trước khi tạo đơn để hết hàng thì dừng ngay', async () => {
+        const txService = await serviceWith({ setName: 'rs0' });
+
+        await txService.create(USER_ID, createDto());
+
+        expect(
+          productModel.findOneAndUpdate.mock.invocationCallOrder[0],
+        ).toBeLessThan(orderModel.create.mock.invocationCallOrder[0]);
+      });
+
+      it('chỉ gửi thông báo sau khi transaction xong', async () => {
+        const txService = await serviceWith({ setName: 'rs0' });
+        connection.transaction.mockImplementation(
+          async (fn: (session: unknown) => unknown) => {
+            const result = await fn(SESSION);
+            expect(
+              notificationsService.notifyOrderStatus,
+            ).not.toHaveBeenCalled();
+            return result;
+          },
+        );
+
+        await txService.create(USER_ID, createDto());
+
+        expect(notificationsService.notifyOrderStatus).toHaveBeenCalledOnce();
+      });
+
+      it('MongoDB standalone thì không dùng transaction, vẫn hoàn tác thủ công', async () => {
+        paymentsService.createForOrder.mockRejectedValue(new Error('boom'));
+        const txService = await serviceWith({ isWritablePrimary: true });
+
+        await expect(txService.create(USER_ID, createDto())).rejects.toThrow(
+          'boom',
+        );
+
+        expect(connection.transaction).not.toHaveBeenCalled();
+        expect(orderModel.findByIdAndDelete).toHaveBeenCalledWith(ORDER_ID);
+        expect(productModel.findByIdAndUpdate).toHaveBeenLastCalledWith(
+          PRODUCT_ID,
+          { $inc: { stock: 1, soldCount: -1 } },
+        );
+      });
+    });
+
     describe('cost snapshot', () => {
-      const savedItems = () => orderModel.create.mock.calls[0][0].items;
+      const savedItems = () => orderModel.create.mock.calls[0][0][0].items;
 
       it('stores the product cost and hides it from the response', async () => {
         productModel.findById.mockResolvedValue({
@@ -453,6 +610,117 @@ describe('OrdersService', () => {
       await expect(
         service.cancel(USER_ID, UserRole.USER, ORDER_ID),
       ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('cancelExpiredUnpaidOrders', () => {
+    const PAYMENT_ID = '507f1f77bcf86cd799439016';
+    const OTHER_ORDER_ID = '507f1f77bcf86cd799439017';
+    const now = new Date('2026-12-07T10:00:00.000Z');
+    const cancelledOrder = (id = ORDER_ID) => ({
+      _id: id,
+      user: USER_ID,
+      status: OrderStatus.CANCELLED,
+      paymentStatus: PaymentStatus.UNPAID,
+      items: [{ product: PRODUCT_ID, quantity: 2 }],
+      coupon: COUPON_ID,
+    });
+
+    beforeEach(() => {
+      orderModel.collection = { name: 'orders' };
+      paymentModel.aggregate = vi
+        .fn()
+        .mockResolvedValue([{ _id: PAYMENT_ID, orderId: ORDER_ID }]);
+      paymentModel.updateOne.mockResolvedValue({ modifiedCount: 1 });
+    });
+
+    it('chỉ lấy payment VNPay quá hạn cộng thời gian chờ, của đơn còn PENDING', async () => {
+      orderModel.findOneAndUpdate.mockResolvedValue(cancelledOrder());
+
+      await service.cancelExpiredUnpaidOrders(now);
+
+      const pipeline = paymentModel.aggregate.mock.calls[0][0];
+      expect(pipeline[0].$match).toEqual({
+        paymentMethod: PaymentMethod.VNPAY,
+        status: {
+          $in: [
+            PaymentTransactionStatus.PENDING,
+            PaymentTransactionStatus.FAILED,
+          ],
+        },
+        expiresAt: {
+          $lt: new Date(now.getTime() - PAYMENT_EXPIRY_GRACE_MS),
+        },
+      });
+      expect(pipeline[2].$lookup.pipeline[0].$match).toEqual({
+        status: OrderStatus.PENDING,
+        paymentStatus: PaymentStatus.UNPAID,
+      });
+    });
+
+    it('huỷ đơn quá hạn, hoàn kho và coupon, báo khách', async () => {
+      orderModel.findOneAndUpdate.mockResolvedValue(cancelledOrder());
+
+      const count = await service.cancelExpiredUnpaidOrders(now);
+
+      expect(count).toBe(1);
+      expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: ORDER_ID,
+          status: OrderStatus.PENDING,
+          paymentStatus: PaymentStatus.UNPAID,
+        },
+        { status: OrderStatus.CANCELLED },
+        { returnDocument: 'after' },
+      );
+      expect(productModel.findByIdAndUpdate).toHaveBeenCalledWith(PRODUCT_ID, {
+        $inc: { stock: 2, soldCount: -2 },
+      });
+      expect(couponModel.findByIdAndUpdate).toHaveBeenCalledWith(COUPON_ID, {
+        $inc: { usedCount: -1 },
+      });
+      expect(notificationsService.notifyOrderStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ status: OrderStatus.CANCELLED }),
+      );
+    });
+
+    it('giữ đơn khi khách vừa thanh toán lại (payment không còn quá hạn)', async () => {
+      paymentModel.updateOne.mockResolvedValue({ modifiedCount: 0 });
+
+      const count = await service.cancelExpiredUnpaidOrders(now);
+
+      expect(count).toBe(0);
+      expect(orderModel.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('không hoàn kho khi thua request khác (IPN ghi PAID hoặc khách tự huỷ)', async () => {
+      orderModel.findOneAndUpdate.mockResolvedValue(null);
+
+      const count = await service.cancelExpiredUnpaidOrders(now);
+
+      expect(count).toBe(0);
+      expect(productModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(couponModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+    });
+
+    it('một đơn lỗi không chặn các đơn còn lại', async () => {
+      paymentModel.aggregate.mockResolvedValue([
+        { _id: PAYMENT_ID, orderId: ORDER_ID },
+        { _id: PAYMENT_ID, orderId: OTHER_ORDER_ID },
+      ]);
+      orderModel.findOneAndUpdate
+        .mockRejectedValueOnce(new Error('db down'))
+        .mockResolvedValueOnce(cancelledOrder(OTHER_ORDER_ID));
+
+      const count = await service.cancelExpiredUnpaidOrders(now);
+
+      expect(count).toBe(1);
+      expect(notificationsService.notifyOrderStatus).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notifyOrderStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ _id: OTHER_ORDER_ID }),
+      );
     });
   });
 

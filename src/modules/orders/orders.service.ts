@@ -4,11 +4,13 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { InjectModel } from '@nestjs/mongoose';
+import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import aqp from 'api-query-params';
-import { Model } from 'mongoose';
+import type { ClientSession, Connection } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { DiscountType } from '../../common/enums/discount-type.enum.js';
 import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
@@ -52,8 +54,59 @@ import {
   NotificationsService,
 } from '../notifications/notifications.service.js';
 
+interface OrderWriteInput {
+  userId: string;
+  coupon?: string;
+  itemSnapshots: Array<{
+    product: string;
+    variant?: string;
+    productName: string;
+    variantName?: string;
+    image: string;
+    price: number;
+    costPrice?: number;
+    quantity: number;
+  }>;
+  stockChecks: Array<{
+    productId: string;
+    variantId?: string;
+    quantity: number;
+  }>;
+  shippingAddress: {
+    fullName: string;
+    phone: string;
+    province: string;
+    district: string;
+    ward: string;
+    detail: string;
+  };
+  subtotal: number;
+  discount: number;
+  shippingFee: number;
+  total: number;
+  paymentMethod: PaymentMethod;
+  note?: string;
+}
+
+/** Những gì writeOrder đã ghi, để hoàn tác khi không có transaction */
+interface AppliedOrderWrites {
+  stockChanges: Array<{
+    productId: string;
+    variantId?: string;
+    quantity: number;
+  }>;
+  couponApplied: boolean;
+  orderId?: string;
+}
+
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
+
+// Thời gian chờ thêm sau expiresAt của payment VNPay trước khi tự huỷ đơn,
+// bằng thời hạn mặc định của một link thanh toán VNPay
+export const PAYMENT_EXPIRY_GRACE_MS = 15 * 60 * 1000;
+// Số đơn tối đa huỷ trong một lần chạy, phần còn lại để lần chạy sau
+const EXPIRY_BATCH_SIZE = 200;
 
 // Chỉ cho phép chuyển trạng thái theo chiều tiến.
 // Huỷ đơn đi qua cancel(), hoàn tiền đi qua refund service.
@@ -78,7 +131,7 @@ const NON_REVENUE_STATUSES: OrderStatus[] = [
 ];
 
 @Injectable()
-export class OrdersService {
+export class OrdersService implements OnModuleInit {
   private readonly logger = new Logger(OrdersService.name);
 
   constructor(
@@ -97,7 +150,30 @@ export class OrdersService {
     private readonly addressesService: AddressesService,
     private readonly paymentsService: PaymentsService,
     private readonly notificationsService: NotificationsService,
+    @InjectConnection() private readonly connection?: Connection,
   ) {}
+
+  // Transaction chỉ chạy trên replica set hoặc sharded cluster
+  private transactionsSupported = false;
+
+  async onModuleInit() {
+    if (!this.connection?.db) return;
+    try {
+      const hello = await this.connection.db.admin().command({ hello: 1 });
+      this.transactionsSupported =
+        Boolean(hello.setName) || hello.msg === 'isdbgrid';
+    } catch (error) {
+      this.logger.error(
+        'Không kiểm tra được MongoDB có hỗ trợ transaction hay không',
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+    if (!this.transactionsSupported) {
+      this.logger.warn(
+        'MongoDB không phải replica set: tạo đơn dùng hoàn tác thủ công thay cho transaction',
+      );
+    }
+  }
 
   private assertAdmin(userRole: UserRole) {
     if (userRole !== UserRole.ADMIN) {
@@ -418,14 +494,80 @@ export class OrdersService {
     discount = Math.round(discount);
     const total = Math.max(Math.round(subtotal - discount + shippingFee), 0);
 
-    // Track lại những gì đã ghi thành công, để revert nếu bước sau fail
-    const appliedStockChanges: Array<{
-      productId: string;
-      variantId?: string;
-      quantity: number;
-    }> = [];
-    let couponApplied = false;
-    let createdOrderId: string | undefined;
+    const writeInput: OrderWriteInput = {
+      userId,
+      coupon,
+      itemSnapshots,
+      stockChecks: [...stockChecks.values()],
+      shippingAddress: snapshotShippingAddress,
+      subtotal,
+      discount,
+      shippingFee,
+      total,
+      paymentMethod,
+      note,
+    };
+    // Có transaction: lỗi ở bất kỳ bước nào thì MongoDB huỷ toàn bộ, kể cả khi
+    // process chết giữa chừng. Không có: tự hoàn tác những bước đã ghi
+    const { order, payment, lowStockItems } =
+      this.connection && this.transactionsSupported
+        ? await this.connection.transaction((session) =>
+            this.writeOrder(writeInput, session),
+          )
+        : await this.writeOrderWithCompensation(writeInput);
+
+    // Các bước dưới chạy sau khi đơn đã lưu chắc chắn; lỗi ở đây không huỷ đơn
+    try {
+      const itemFilters = items.map((item) => {
+        if (item.variant) {
+          return { product: item.product, variant: item.variant };
+        }
+        return { product: item.product, variant: { $exists: false } };
+      });
+      await this.cartModel.updateOne(
+        { user: userId },
+        { $pull: { items: { $or: itemFilters } } },
+      );
+    } catch (cartError) {
+      this.logger.error(
+        `Không thể dọn dẹp giỏ hàng cho user ${userId} sau khi đặt đơn:`,
+        cartError instanceof Error ? cartError.stack : String(cartError),
+      );
+    }
+
+    // Thông báo chạy nền, không chờ: chúng chiếm 5/13 lệnh DB của một đơn và
+    // phải chờ ghi journal, trong khi đơn đã lưu xong. Các hàm notify tự bắt lỗi;
+    // catch thêm để chắc chắn không có unhandled rejection làm sập process
+    void Promise.all([
+      this.notificationsService.notifyOrderStatus(order),
+      this.notificationsService.notifyAdminsNewOrder(order),
+      this.notificationsService.notifyAdminsLowStock(lowStockItems),
+    ]).catch((error) =>
+      this.logger.error(
+        `Không gửi được thông báo cho đơn ${order.orderCode}`,
+        error instanceof Error ? error.stack : String(error),
+      ),
+    );
+
+    return {
+      message: 'Tạo đơn hàng thành công',
+      order: hideItemCosts(order),
+      payment,
+    };
+  }
+
+  /**
+   * Ghi đơn: trừ kho, tăng lượt dùng coupon, tạo order và payment.
+   * Có session thì mọi lệnh chạy trong transaction; transaction có thể chạy lại
+   * hàm này khi gặp xung đột ghi, nên mọi trạng thái phải tạo mới trong hàm.
+   * `applied` ghi lại những gì đã ghi để hoàn tác khi không có transaction.
+   */
+  private async writeOrder(
+    input: OrderWriteInput,
+    session?: ClientSession,
+    applied?: AppliedOrderWrites,
+  ) {
+    const { userId, coupon, itemSnapshots } = input;
     // Mặt hàng mà đơn này làm tồn kho rơi xuống ngưỡng thấp (mỗi lần trừ kho là
     // atomic nên chỉ đúng một đơn vượt ngưỡng, admin không bị báo trùng)
     const lowStockItems: LowStockItem[] = [];
@@ -435,16 +577,16 @@ export class OrdersService {
     const crossedLowStock = (stock: number, quantity: number) =>
       stock <= LOW_STOCK_THRESHOLD && stock + quantity > LOW_STOCK_THRESHOLD;
 
-    try {
-      const orderCode = `ORD-${Date.now().toString(36).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`;
+    const orderCode = `ORD-${Date.now().toString(36).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`;
 
-      for (const { productId, variantId, quantity } of stockChecks.values()) {
+    const reserveStock = async () => {
+      for (const { productId, variantId, quantity } of input.stockChecks) {
         if (variantId) {
           const updatedVariant =
             await this.productVariantModel.findOneAndUpdate(
               { _id: variantId, product: productId, stock: { $gte: quantity } },
               { $inc: { stock: -quantity } },
-              { returnDocument: 'after' },
+              { returnDocument: 'after', session },
             );
           if (!updatedVariant) {
             throw new BadRequestException(
@@ -458,11 +600,20 @@ export class OrdersService {
               stock: updatedVariant.stock,
             });
           }
+          // Tồn kho sản phẩm có biến thể là tổng các biến thể nên trừ theo.
+          // Dùng $inc để các đơn chạy cùng lúc không ghi đè lẫn nhau
+          await this.productModel.findByIdAndUpdate(
+            productId,
+            { $inc: { soldCount: quantity, stock: -quantity } },
+            { session },
+          );
         } else {
+          // Trừ kho và tăng soldCount trong cùng một lệnh: bớt một lần ghi và
+          // transaction giữ document sản phẩm ngắn hơn, ít xung đột hơn
           const updatedProduct = await this.productModel.findOneAndUpdate(
             { _id: productId, stock: { $gte: quantity } },
-            { $inc: { stock: -quantity } },
-            { returnDocument: 'after' },
+            { $inc: { stock: -quantity, soldCount: quantity } },
+            { returnDocument: 'after', session },
           );
           if (!updatedProduct) {
             throw new BadRequestException(
@@ -476,17 +627,11 @@ export class OrdersService {
             });
           }
         }
-        // Sản phẩm có biến thể: tồn kho sản phẩm là tổng các biến thể nên trừ theo.
-        // Dùng $inc để các đơn chạy cùng lúc không ghi đè lẫn nhau
-        await this.productModel.findByIdAndUpdate(productId, {
-          $inc: {
-            soldCount: quantity,
-            ...(variantId ? { stock: -quantity } : {}),
-          },
-        });
-        appliedStockChanges.push({ productId, variantId, quantity });
+        applied?.stockChanges.push({ productId, variantId, quantity });
       }
+    };
 
+    const applyCoupon = async () => {
       if (coupon) {
         const currentTime = new Date();
         const updatedCoupon = await this.couponModel.findOneAndUpdate(
@@ -498,84 +643,85 @@ export class OrdersService {
             $expr: { $lt: ['$usedCount', '$usageLimit'] },
           },
           { $inc: { usedCount: 1 } },
-          { returnDocument: 'after' },
+          { returnDocument: 'after', session },
         );
 
         if (!updatedCoupon) {
           throw new BadRequestException('Mã giảm giá đã hết lượt sử dụng');
         }
-        couponApplied = true;
+        if (applied) applied.couponApplied = true;
       }
+    };
 
-      const order = await this.orderModel.create({
-        orderCode,
-        user: userId,
-        items: itemSnapshots,
-        shippingAddress: snapshotShippingAddress,
-        coupon: coupon ?? undefined,
-        subtotal,
-        discount,
-        shippingFee,
-        total,
-        status: OrderStatus.PENDING,
-        paymentStatus: PaymentStatus.UNPAID,
-        paymentMethod,
-        note,
-      });
-      createdOrderId = order._id.toString();
+    const createOrderAndPayment = async () => {
+      const [order] = await this.orderModel.create(
+        [
+          {
+            orderCode,
+            user: userId,
+            items: itemSnapshots,
+            shippingAddress: input.shippingAddress,
+            coupon: coupon ?? undefined,
+            subtotal: input.subtotal,
+            discount: input.discount,
+            shippingFee: input.shippingFee,
+            total: input.total,
+            status: OrderStatus.PENDING,
+            paymentStatus: PaymentStatus.UNPAID,
+            paymentMethod: input.paymentMethod,
+            note: input.note,
+          },
+        ],
+        { session },
+      );
+      if (applied) applied.orderId = order._id.toString();
 
       const payment = await this.paymentsService.createForOrder(
         userId,
-        createdOrderId,
+        order._id.toString(),
         order.orderCode,
         order.total,
-        paymentMethod,
+        input.paymentMethod,
+        session,
       );
+      return { order, payment };
+    };
 
-      // Tự động dọn dẹp các items đã mua khỏi giỏ hàng của user
-      try {
-        const itemFilters = items.map((item) => {
-          if (item.variant) {
-            return { product: item.product, variant: item.variant };
-          }
-          return { product: item.product, variant: { $exists: false } };
-        });
-        await this.cartModel.updateOne(
-          { user: userId },
-          { $pull: { items: { $or: itemFilters } } },
-        );
-      } catch (cartError) {
-        this.logger.error(
-          `Không thể dọn dẹp giỏ hàng cho user ${userId} sau khi đặt đơn:`,
-          cartError instanceof Error ? cartError.stack : String(cartError),
-        );
-      }
+    // Trừ kho trước: hết hàng thì dừng ngay, chưa tạo gì phải huỷ hay xoá.
+    // Trong transaction, nhiều đơn cùng mua một sản phẩm sẽ gặp WriteConflict
+    // ngay ở lệnh đầu tiên nên lần chạy lại rẻ (đã đo: trừ kho sau cùng chậm hơn)
+    await reserveStock();
+    await applyCoupon();
+    return { ...(await createOrderAndPayment()), lowStockItems };
+  }
 
-      await this.notificationsService.notifyOrderStatus(order);
-      await this.notificationsService.notifyAdminsNewOrder(order);
-      await this.notificationsService.notifyAdminsLowStock(lowStockItems);
-
-      return {
-        message: 'Tạo đơn hàng thành công',
-        order: hideItemCosts(order),
-        payment,
-      };
+  /**
+   * Dùng khi MongoDB không hỗ trợ transaction (không phải replica set):
+   * lỗi giữa chừng thì hoàn lại những gì đã ghi. Process chết giữa chừng thì
+   * không hoàn tác được, đây là lý do nên chạy replica set.
+   */
+  private async writeOrderWithCompensation(input: OrderWriteInput) {
+    const applied: AppliedOrderWrites = {
+      stockChanges: [],
+      couponApplied: false,
+    };
+    try {
+      return await this.writeOrder(input, undefined, applied);
     } catch (err) {
-      // Compensation: hoàn lại những gì đã ghi thành công trước khi lỗi xảy ra.
-      // Xoá order trước để không để lại đơn "mồ côi" không có payment.
-      if (createdOrderId) {
+      // Xoá order trước để không để lại đơn "mồ côi" không có payment
+      if (applied.orderId) {
         try {
-          await this.orderModel.findByIdAndDelete(createdOrderId);
+          await this.orderModel.findByIdAndDelete(applied.orderId);
         } catch (error) {
           this.logger.error(
-            `Không xoá được đơn mồ côi ${createdOrderId}`,
+            `Không xoá được đơn mồ côi ${applied.orderId}`,
             error instanceof Error ? error.stack : String(error),
           );
         }
       }
       await this.restoreStockAndCoupon(
-        appliedStockChanges,
-        couponApplied ? coupon : undefined,
+        applied.stockChanges,
+        applied.couponApplied ? input.coupon : undefined,
       );
       throw err;
     }
@@ -781,23 +927,33 @@ export class OrdersService {
       );
     }
 
-    // Chuyển trạng thái nguyên tử: 2 request huỷ cùng lúc thì chỉ 1 request
-    // thắng, tránh hoàn kho 2 lần.
-    const cancelled = await this.orderModel.findOneAndUpdate(
-      {
-        _id,
-        status: { $in: cancellableStatuses },
-        paymentStatus: PaymentStatus.UNPAID,
-      },
-      { status: OrderStatus.CANCELLED },
-      { returnDocument: 'after' },
-    );
+    const cancelled = await this.cancelUnpaidOrder({
+      _id,
+      status: { $in: cancellableStatuses },
+    });
 
     if (!cancelled) {
       throw new BadRequestException(
         'Đơn hàng vừa được cập nhật, không thể huỷ. Vui lòng tải lại',
       );
     }
+
+    return { message: 'Huỷ đơn hàng thành công', order: cancelled };
+  }
+
+  /**
+   * Huỷ đơn chưa thanh toán khớp filter, rồi mới hoàn kho, coupon và báo khách.
+   * Chuyển trạng thái nguyên tử: 2 request huỷ cùng lúc (hoặc huỷ cùng lúc với
+   * IPN ghi PAID) thì chỉ 1 request thắng, tránh hoàn kho 2 lần.
+   * Trả null khi đơn không còn khớp điều kiện.
+   */
+  private async cancelUnpaidOrder(filter: Record<string, unknown>) {
+    const cancelled = await this.orderModel.findOneAndUpdate(
+      { ...filter, paymentStatus: PaymentStatus.UNPAID },
+      { status: OrderStatus.CANCELLED },
+      { returnDocument: 'after' },
+    );
+    if (!cancelled) return null;
 
     // Vô hiệu hoá giao dịch đang chờ để không cấp thêm link thanh toán cho đơn đã huỷ
     await this.paymentModel.updateOne(
@@ -823,8 +979,87 @@ export class OrdersService {
     );
 
     await this.notificationsService.notifyOrderStatus(cancelled);
+    return cancelled;
+  }
 
-    return { message: 'Huỷ đơn hàng thành công', order: cancelled };
+  /**
+   * Huỷ đơn VNPay quá hạn thanh toán để trả hàng về kho. Gọi định kỳ từ
+   * OrderExpiryScheduler.
+   * - Chỉ huỷ đơn còn PENDING: đơn admin đã xác nhận thì để admin xử lý.
+   * - Chờ thêm PAYMENT_EXPIRY_GRACE_MS sau expiresAt để khách đang thanh toán
+   *   dở trên VNPay kịp hoàn tất. Tiền về sau khi đã huỷ vẫn được IPN ghi nhận
+   *   và gắn requiresManualRefund như mọi đơn đã đóng.
+   * - Chạy song song trên nhiều instance vẫn an toàn: mỗi đơn chỉ một lần huỷ.
+   * Trả về số đơn đã huỷ.
+   */
+  async cancelExpiredUnpaidOrders(now = new Date()) {
+    const cutoff = new Date(now.getTime() - PAYMENT_EXPIRY_GRACE_MS);
+    const expiredFilter = {
+      paymentMethod: PaymentMethod.VNPAY,
+      status: {
+        $in: [
+          PaymentTransactionStatus.PENDING,
+          PaymentTransactionStatus.FAILED,
+        ],
+      },
+      expiresAt: { $lt: cutoff },
+    };
+
+    // Lọc sẵn đơn còn PENDING ngay trong query để payment của đơn admin đã
+    // xác nhận không chiếm chỗ trong mỗi lô
+    const candidates = await this.paymentModel.aggregate<{
+      _id: Types.ObjectId;
+      orderId: Types.ObjectId;
+    }>([
+      { $match: expiredFilter },
+      { $sort: { expiresAt: 1 } },
+      {
+        $lookup: {
+          from: this.orderModel.collection.name,
+          localField: 'orderId',
+          foreignField: '_id',
+          pipeline: [
+            {
+              $match: {
+                status: OrderStatus.PENDING,
+                paymentStatus: PaymentStatus.UNPAID,
+              },
+            },
+            { $project: { _id: 1 } },
+          ],
+          as: 'openOrder',
+        },
+      },
+      { $match: { 'openOrder.0': { $exists: true } } },
+      { $limit: EXPIRY_BATCH_SIZE },
+      { $project: { orderId: 1 } },
+    ]);
+
+    let cancelledCount = 0;
+    for (const { _id, orderId } of candidates) {
+      try {
+        // Khoá payment trước: khách vừa bấm thanh toán lại (retry gia hạn
+        // expiresAt) thì điều kiện không còn khớp và đơn được giữ nguyên
+        const claimed = await this.paymentModel.updateOne(
+          { _id, ...expiredFilter },
+          { status: PaymentTransactionStatus.EXPIRED },
+        );
+        if (claimed.modifiedCount === 0) continue;
+
+        const cancelled = await this.cancelUnpaidOrder({
+          _id: orderId,
+          status: OrderStatus.PENDING,
+        });
+        if (cancelled) cancelledCount++;
+      } catch (error) {
+        // Một đơn lỗi không chặn các đơn còn lại; lần chạy sau sẽ thử lại
+        this.logger.error(
+          `Không huỷ được đơn quá hạn thanh toán ${String(orderId)}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+    return cancelledCount;
   }
 
   /**

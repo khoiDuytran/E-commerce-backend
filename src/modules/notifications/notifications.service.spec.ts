@@ -10,6 +10,7 @@ import { NotificationsGateway, userRoom } from './notifications.gateway.js';
 import { NotificationsService } from './notifications.service.js';
 import {
   NOTIFICATION_TTL_SECONDS,
+  NOTIFICATION_WRITE_CONCERN,
   NotificationSchema,
 } from './schemas/notification.schema.js';
 
@@ -119,6 +120,20 @@ describe('NotificationsService', () => {
       expect(gateway.sendToUser).toHaveBeenCalledWith(
         USER_ID,
         expect.objectContaining({ _id: NOTIFICATION_ID, user: USER_ID }),
+      );
+    });
+
+    it('ghi thông báo không chờ journal (w: 1, j: false)', async () => {
+      await service.notifyOrderStatus(order);
+
+      // Phải truyền thẳng vào insertMany: Mongoose không lấy writeConcern
+      // của schema cho insertMany
+      expect(model.insertMany).toHaveBeenCalledWith(expect.any(Array), {
+        writeConcern: { w: 1, j: false },
+      });
+      // Update/delete của thông báo dùng writeConcern ở schema
+      expect(NotificationSchema.get('writeConcern')).toEqual(
+        NOTIFICATION_WRITE_CONCERN,
       );
     });
 

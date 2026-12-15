@@ -26,6 +26,8 @@ import { DashboardModule } from './modules/dashboard/dashboard.module.js';
 import { CloudinaryModule } from './modules/cloudinary/cloudinary.module.js';
 import { NotificationsModule } from './modules/notifications/notifications.module.js';
 import { BannersModule } from './modules/banners/banners.module.js';
+import { RedisModule } from './core/redis/redis.module.js';
+import { MailModule } from './mail/mail.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
@@ -36,6 +38,8 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     AddressesModule,
     ProductModule,
     ConfigModule.forRoot({ isGlobal: true }),
+    RedisModule,
+    MailModule,
     MongooseModule.forRootAsync({
       imports: [ConfigModule],
       useFactory: async (configService: ConfigService) => ({

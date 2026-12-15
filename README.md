@@ -101,7 +101,20 @@ npm run build
 
 # Chạy bản đã build
 npm run start:prod
+
+# Chạy nhiều worker bằng PM2 cluster (cần REDIS_URL)
+npm run start:cluster
 ```
+
+### Chạy nhiều worker
+
+`npm run start:cluster` chạy `dist/main.js` bằng PM2 cluster mode theo [ecosystem.config.cjs](ecosystem.config.cjs). Các worker dùng chung cổng `PORT`.
+
+- Bắt buộc cấu hình `REDIS_URL`: rate limit, Socket.IO và hàng đợi mail dùng Redis để chia sẻ giữa các worker. Thiếu `REDIS_URL` thì worker từ chối khởi động.
+- `WEB_CONCURRENCY`: số worker, mặc định bằng số core. Nếu MongoDB hoặc Redis chạy cùng máy thì đặt thấp hơn để chừa CPU cho chúng.
+- Trên Linux, Node chia kết nối cho các worker theo vòng tròn. Trên Windows phải đặt `NODE_CLUSTER_SCHED_POLICY=rr` trước khi khởi động daemon PM2, nếu không tải dồn vào một vài worker.
+- `npx pm2 reload ecosystem.config.cjs` thay lần lượt từng worker, không làm rơi request.
+- Thêm worker chỉ giúp khi CPU của Node là nút cổ chai. Đo trên máy dev: 1 worker khoảng 120 đơn/giây, 2 worker khoảng 150, 4 worker không tăng thêm vì MongoDB phải chờ ghi journal xuống đĩa.
 
 API sử dụng global prefix `/api`. Khi chạy local, server mặc định có thể truy cập tại:
 

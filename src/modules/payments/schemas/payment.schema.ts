@@ -64,3 +64,5 @@ export const paymentOrderFilter = (orderId: Types.ObjectId | string) => ({
 
 PaymentSchema.index({ orderId: 1 }, { unique: true });
 PaymentSchema.index({ userId: 1, createdAt: -1 });
+// Job huỷ đơn VNPay quá hạn thanh toán lọc theo status và expiresAt
+PaymentSchema.index({ status: 1, expiresAt: 1 });

@@ -14,14 +14,21 @@ import {
   DEFAULT_AUTH_THROTTLE,
   THROTTLE_ERROR_MESSAGE,
 } from './auth-throttle.js';
+import { REDIS_CLIENT, type RedisClient } from '../core/redis/redis.module.js';
+import { RedisThrottlerStorage } from '../core/redis/redis-throttler.storage.js';
 
 @Module({
   imports: [
     UsersModule,
-    // Bộ đếm lưu trong bộ nhớ: đủ khi chạy 1 instance, chạy nhiều instance cần storage Redis
-    ThrottlerModule.forRoot({
-      throttlers: [{ name: 'default', ...DEFAULT_AUTH_THROTTLE }],
-      errorMessage: THROTTLE_ERROR_MESSAGE,
+    // Có Redis thì bộ đếm dùng chung cho mọi instance; không có thì lưu trong
+    // bộ nhớ, chỉ đúng khi chạy 1 instance
+    ThrottlerModule.forRootAsync({
+      inject: [REDIS_CLIENT],
+      useFactory: (redis: RedisClient) => ({
+        throttlers: [{ name: 'default', ...DEFAULT_AUTH_THROTTLE }],
+        errorMessage: THROTTLE_ERROR_MESSAGE,
+        storage: redis ? new RedisThrottlerStorage(redis) : undefined,
+      }),
     }),
     RefreshTokensModule,
     JwtModule.registerAsync({

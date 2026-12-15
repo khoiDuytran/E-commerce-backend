@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import mongoose, { Model } from 'mongoose';
+import mongoose, { Model, type ClientSession } from 'mongoose';
 import { Order, OrderDocument } from '../orders/schemas/order.schema.js';
 import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
@@ -134,22 +134,30 @@ export class PaymentsService {
     orderCode: string,
     amount: number,
     paymentMethod: PaymentMethod,
+    // Session của transaction tạo đơn, để payment được huỷ cùng đơn khi lỗi
+    session?: ClientSession,
   ) {
-    const payment = await this.paymentModel.create({
-      orderId,
-      orderCode,
-      userId,
-      paymentMethod,
-      amount,
-      expiresAt:
-        paymentMethod === PaymentMethod.VNPAY
-          ? new Date(Date.now() + 30 * 60 * 1000)
-          : undefined,
-      vnpCreateDate:
-        paymentMethod === PaymentMethod.VNPAY
-          ? this.vnpayService.newCreateDate()
-          : undefined,
-    });
+    const [payment] = await this.paymentModel.create(
+      [
+        {
+          orderId,
+          orderCode,
+          userId,
+          paymentMethod,
+          amount,
+          expiresAt:
+            paymentMethod === PaymentMethod.VNPAY
+              ? new Date(Date.now() + 30 * 60 * 1000)
+              : undefined,
+          vnpCreateDate:
+            paymentMethod === PaymentMethod.VNPAY
+              ? this.vnpayService.newCreateDate()
+              : undefined,
+        },
+      ],
+      { session },
+    );
+    // Payment mới đã có vnpCreateDate nên paymentView không ghi thêm vào DB
     return this.paymentView(payment);
   }
 

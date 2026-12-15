@@ -6,6 +6,7 @@ import { Coupon, CouponSchema } from '../coupons/schemas/coupon.schema.js';
 import { Product, ProductSchema } from '../products/schemas/product.schema.js';
 import { OrdersController } from './orders.controller.js';
 import { OrdersService } from './orders.service.js';
+import { OrderExpiryScheduler } from './order-expiry.scheduler.js';
 import { Order, OrderSchema } from './schemas/order.schema.js';
 import { Payment, PaymentSchema } from '../payments/schemas/payment.schema.js';
 import { PaymentsModule } from '../payments/payments.module.js';
@@ -30,7 +31,7 @@ import { Cart, CartSchema } from '../carts/schemas/cart.schema.js';
     ]),
   ],
   controllers: [OrdersController],
-  providers: [OrdersService],
+  providers: [OrdersService, OrderExpiryScheduler],
   exports: [OrdersService],
 })
 export class OrdersModule {}

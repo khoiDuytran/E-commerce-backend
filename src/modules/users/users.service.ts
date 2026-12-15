@@ -22,7 +22,7 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import dayjs from 'dayjs';
 import { CreateAuthDto } from '../../auth/dto/create-auth.dto.js';
-import { MailerService } from '@nestjs-modules/mailer';
+import { MailQueueService } from '../../mail/mail-queue.service.js';
 import { CodeAuthDto } from '../../auth/dto/code-auth.dto.js';
 import { ChangePasswordAuthDto } from '../../auth/dto/change-password.dto.js';
 import { UserRole } from '../../common/enums/user-role.enum.js';
@@ -33,7 +33,7 @@ export class UsersService {
   constructor(
     @InjectModel(User.name)
     private userModel: Model<User>,
-    private readonly mailerService: MailerService,
+    private readonly mailService: MailQueueService,
     private readonly refreshTokensService: RefreshTokensService,
   ) { }
 
@@ -98,7 +98,7 @@ export class UsersService {
     //send mail
     // Tài khoản đã tạo xong: lỗi gửi mail không làm hỏng đăng ký, user có thể gửi lại qua retry-active
     try {
-      await this.mailerService.sendMail({
+      await this.mailService.sendMail({
         to: user.email,
         subject: 'Activate your account at E-Commerce',
         template: 'register',
@@ -160,7 +160,7 @@ export class UsersService {
 
     //send email
     try {
-      await this.mailerService.sendMail({
+      await this.mailService.sendMail({
         to: user.email,
         subject: 'Activate your account at E-commerce',
         template: 'register',
@@ -229,7 +229,7 @@ export class UsersService {
 
     // Mật khẩu đã đổi xong: lỗi gửi mail thông báo không làm hỏng việc đổi mật khẩu
     try {
-      await this.mailerService.sendMail({
+      await this.mailService.sendMail({
         to: user.email,
         subject: 'Mật khẩu tài khoản E-commerce đã được thay đổi',
         template: 'password-changed',
@@ -409,7 +409,7 @@ export class UsersService {
       codeExpired: dayjs().add(5, 'minutes').toDate(),
     });
     try {
-      await this.mailerService.sendMail({
+      await this.mailService.sendMail({
         to: user.email,
         subject,
         template: 'account-code',

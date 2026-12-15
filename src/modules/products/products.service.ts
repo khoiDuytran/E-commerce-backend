@@ -117,17 +117,22 @@ export class ProductService {
     pageSize =
       !pageSize || pageSize < 1 ? 10 : Math.min(pageSize, MAX_PAGE_SIZE);
 
-    const totalItems = await this.productModel.countDocuments(filter);
-    const totalPages = Math.ceil(totalItems / pageSize);
     const skip = (current - 1) * pageSize;
 
-    const results = await this.productModel
-      .find(filter)
-      .select(includeCost ? '+costPrice' : '')
-      .limit(pageSize)
-      .skip(skip)
-      .sort(sort as any)
-      .populate('category');
+    // Đếm và lấy trang chạy song song. lean() trả object thuần, bỏ bước dựng
+    // document Mongoose vì kết quả chỉ để trả về JSON
+    const [totalItems, results] = await Promise.all([
+      this.productModel.countDocuments(filter),
+      this.productModel
+        .find(filter)
+        .select(includeCost ? '+costPrice' : '')
+        .limit(pageSize)
+        .skip(skip)
+        .sort(sort as any)
+        .populate('category')
+        .lean(),
+    ]);
+    const totalPages = Math.ceil(totalItems / pageSize);
 
     if (!includeCost) {
       return {
@@ -143,7 +148,7 @@ export class ProductService {
     return {
       meta: { current, pageSize, pages: totalPages, total: totalItems },
       results: results.map((product) => ({
-        ...product.toObject(),
+        ...product,
         variantCount: variantCounts.get(String(product._id)) ?? 0,
       })),
     };

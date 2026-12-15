@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import aqp from 'api-query-params';
-import { Model, Types } from 'mongoose';
+import { Model, Types, type InsertManyOptions } from 'mongoose';
 import { DiscountType } from '../../common/enums/discount-type.enum.js';
 import { NotificationType } from '../../common/enums/notification-type.enum.js';
 import { OrderStatus } from '../../common/enums/order-status.enum.js';
@@ -19,10 +19,17 @@ import {
 } from '../wishlist/schemas/wishlist.schema.js';
 import { NotificationsGateway } from './notifications.gateway.js';
 import {
+  NOTIFICATION_WRITE_CONCERN,
   Notification,
   NotificationDocument,
 } from './schemas/notification.schema.js';
 import { WebPushService } from './web-push.service.js';
+
+// Kiểu InsertManyOptions của Mongoose thiếu writeConcern, nhưng lúc chạy option
+// này được chuyển nguyên xuống driver
+const insertOptions: InsertManyOptions & {
+  writeConcern: typeof NOTIFICATION_WRITE_CONCERN;
+} = { writeConcern: NOTIFICATION_WRITE_CONCERN };
 
 // Ngưỡng tồn kho thấp, cùng ngưỡng với dashboard
 export const LOW_STOCK_THRESHOLD = 5;
@@ -458,6 +465,7 @@ export class NotificationsService {
           link: content.link,
           data: content.data ?? {},
         })),
+        insertOptions,
       );
       const offline: string[] = [];
       for (const doc of docs) {
