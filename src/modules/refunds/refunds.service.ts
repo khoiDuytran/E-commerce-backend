@@ -14,19 +14,12 @@ import {
   runInTransaction,
   sessionArgs,
 } from '../../helpers/transaction.js';
-import aqp from 'api-query-params';
 import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import { RefundStatus } from '../../common/enums/refund-status.enum.js';
-import {
-  escapeRegex,
-  readQueryDate,
-  readQueryString,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
-  validateFilterValues,
-} from '../../helpers/utils.js';
+import { validateObjectIdHelper } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 import { restockItem } from '../../helpers/product-stock.js';
 import { Order, OrderDocument } from '../orders/schemas/order.schema.js';
 import {
@@ -48,9 +41,6 @@ import { CreateRefundDto } from './dto/create-refund.dto.js';
 import { UpdateRefundDto } from './dto/update-refund.dto.js';
 import { Refund, RefundDocument } from './schemas/refund.schema.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
-
-const DEFAULT_PAGE_SIZE = 10;
-const MAX_PAGE_SIZE = 100;
 
 // Trạng thái đơn tương ứng với từng bước xử lý yêu cầu hoàn
 const ORDER_STATUS_BY_REFUND: Record<
@@ -121,52 +111,29 @@ export class RefundsService implements OnModuleInit {
     pageSize?: number,
     populateUser = false,
   ) {
-    // Tham số riêng, không đi qua aqp: tìm mã đơn và khoảng ngày gửi yêu cầu
-    const search = readQueryString(query, 'search');
-    const createdFrom = readQueryDate(query, 'createdFrom');
-    const createdTo = readQueryDate(query, 'createdTo');
-    if (createdFrom && createdTo && createdFrom >= createdTo) {
-      throw new BadRequestException('Khoảng ngày lọc không hợp lệ');
-    }
-    const rest = { ...query };
-    for (const key of ['search', 'createdFrom', 'createdTo', 'paymentMethod']) {
-      delete rest[key];
-    }
+    const { filter, sort, searchRegex, params, page, size, skip } =
+      parseListQuery(query, current, pageSize, {
+        allowedValues: { status: Object.values(RefundStatus) },
+        // Phương thức thanh toán nằm ở Payment, không phải field của refund
+        params: { paymentMethod: Object.values(PaymentMethod) },
+        createdAtRange: true,
+        defaultSort: { createdAt: -1 },
+      });
 
-    const { filter, sort } = aqp(rest);
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, { status: Object.values(RefundStatus) });
-    delete filter.current;
-    delete filter.pageSize;
-
-    if (search) filter.orderCode = new RegExp(escapeRegex(search), 'i');
-    if (createdFrom || createdTo) {
-      filter.createdAt = {
-        ...(createdFrom && { $gte: createdFrom }),
-        ...(createdTo && { $lt: createdTo }),
+    if (searchRegex) filter.orderCode = searchRegex;
+    if (params.paymentMethod) {
+      filter.orderId = {
+        $in: await this.orderIdsPaidBy(params.paymentMethod as PaymentMethod),
       };
     }
 
     // Gán SAU khi parse query để client không ghi đè được filter bắt buộc
     Object.assign(filter, baseFilter);
 
-    const page =
-      Number.isInteger(current) && (current as number) > 0
-        ? (current as number)
-        : 1;
-    const size =
-      Number.isInteger(pageSize) && (pageSize as number) > 0
-        ? Math.min(pageSize as number, MAX_PAGE_SIZE)
-        : DEFAULT_PAGE_SIZE;
-
-    const sortOption =
-      sort && Object.keys(sort).length > 0 ? sort : { createdAt: -1 };
-
     const query$ = this.refundModel
       .find(filter)
-      .sort(sortOption as any)
-      .skip((page - 1) * size)
+      .sort(sort as any)
+      .skip(skip)
       .limit(size)
       .populate('orderId');
     if (populateUser) query$.populate('userId', 'name email');
@@ -303,18 +270,7 @@ export class RefundsService implements OnModuleInit {
     current?: number,
     pageSize?: number,
   ) {
-    const paymentMethod = readQueryString(query, 'paymentMethod');
-    if (
-      paymentMethod !== undefined &&
-      !Object.values(PaymentMethod).includes(paymentMethod as PaymentMethod)
-    ) {
-      throw new BadRequestException('Phương thức thanh toán không hợp lệ');
-    }
-    const baseFilter = paymentMethod
-      ? { orderId: { $in: await this.orderIdsPaidBy(paymentMethod as PaymentMethod) } }
-      : {};
-
-    const page = await this.paginate(baseFilter, query, current, pageSize, true);
+    const page = await this.paginate({}, query, current, pageSize, true);
     const orderIds = page.results.map((refund) => refund.orderId?._id ?? refund.orderId);
     const payments = await this.paymentModel
       .find({ orderId: { $in: orderIds } })

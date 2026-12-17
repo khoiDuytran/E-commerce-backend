@@ -179,7 +179,7 @@ describe('OrdersService', () => {
       mockList();
       await service.findAll(USER_ID, { search: ' ORD-(a+)+$ ' }, 1, 10);
       expect(orderModel.find).toHaveBeenCalledWith({
-        orderCode: { $regex: 'ORD-\\(a\\+\\)\\+\\$', $options: 'i' },
+        orderCode: /ORD-\(a\+\)\+\$/i,
         user: USER_ID,
       });
     });

@@ -4,18 +4,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import { Model } from 'mongoose';
 import { CloudinaryService } from '../cloudinary/cloudinary.service.js';
 import {
-  MAX_PAGE_SIZE,
-  escapeRegex,
-  readQueryString,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
   BOOLEAN_VALUES,
-  validateFilterValues,
+  validateObjectIdHelper,
 } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 import { CreateBannerDto } from './dto/create-banner.dto.js';
 import { UpdateBannerDto } from './dto/update-banner.dto.js';
 import {
@@ -63,34 +58,38 @@ export class BannersService {
     current: number,
     pageSize: number,
   ) {
-    // search tìm theo tiêu đề, escape ở server thay vì nhận regex từ client
-    const search = readQueryString(query, 'search');
-    const rest = { ...query };
-    delete rest.search;
+    const { filter, sort, searchRegex, page, size, skip } = parseListQuery(
+      query,
+      current,
+      pageSize,
+      {
+        allowedValues: {
+          isActive: BOOLEAN_VALUES,
+          mediaType: BANNER_MEDIA_TYPES,
+        },
+        // Cùng thứ tự hiển thị trên trang chủ
+        defaultSort: { sortOrder: 1, createdAt: -1 },
+      },
+    );
+    // search tìm theo tiêu đề
+    if (searchRegex) filter.title = searchRegex;
 
-    const { filter, sort } = aqp(rest as Record<string, string>);
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, { isActive: BOOLEAN_VALUES, mediaType: BANNER_MEDIA_TYPES });
-    delete filter.current;
-    delete filter.pageSize;
-    if (search) filter.title = new RegExp(escapeRegex(search), 'i');
-
-    if (!current || current < 1) current = 1;
-    pageSize =
-      !pageSize || pageSize < 1 ? 10 : Math.min(pageSize, MAX_PAGE_SIZE);
-
-    const totalItems = await this.bannerModel.countDocuments(filter);
-    const totalPages = Math.ceil(totalItems / pageSize);
-    const skip = (current - 1) * pageSize;
-    const results = await this.bannerModel
-      .find(filter)
-      .limit(pageSize)
-      .skip(skip)
-      .sort((sort as any) ?? { sortOrder: 1, createdAt: -1 });
+    const [totalItems, results] = await Promise.all([
+      this.bannerModel.countDocuments(filter),
+      this.bannerModel
+        .find(filter)
+        .limit(size)
+        .skip(skip)
+        .sort(sort as any),
+    ]);
 
     return {
-      meta: { current, pageSize, pages: totalPages, total: totalItems },
+      meta: {
+        current: page,
+        pageSize: size,
+        pages: Math.ceil(totalItems / size),
+        total: totalItems,
+      },
       results,
     };
   }

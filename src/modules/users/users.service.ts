@@ -10,22 +10,16 @@ import {
   UpdateUserRoleDto,
   UpdateUserStatusDto,
 } from './dto/update-user.dto.js';
-import aqp from 'api-query-params';
 import { InjectModel } from '@nestjs/mongoose';
 import { User, UserDocument } from './schemas/user.schema.js';
 import { Model } from 'mongoose';
 import {
-  escapeRegex,
+  BOOLEAN_VALUES,
   hashPasswordHelper,
   isDuplicateKeyErrorHelper,
-  MAX_PAGE_SIZE,
-  readQueryString,
-  removeQueryField,
-  sanitizeQueryFilter,
   validateObjectIdHelper,
-  BOOLEAN_VALUES,
-  validateFilterValues,
 } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 import { v4 as uuidv4 } from 'uuid';
 import dayjs from 'dayjs';
 import { CreateAuthDto } from '../../auth/dto/create-auth.dto.js';
@@ -267,67 +261,44 @@ export class UsersService {
     current: number,
     pageSize: number,
   ) {
-    // search và status là tham số riêng, không đi qua aqp
-    const rest = { ...query };
-    delete rest.search;
-    delete rest.status;
-    const search = readQueryString(query, 'search');
-    const status = readQueryString(query, 'status');
-    if (status !== undefined && !Object.hasOwn(USER_STATUS_FILTERS, status)) {
-      throw new BadRequestException('Trạng thái lọc không hợp lệ');
+    const { filter, sort, searchRegex, params, page, size, skip } =
+      parseListQuery(query, current, pageSize, {
+        allowedValues: {
+          role: Object.values(UserRole),
+          isActive: BOOLEAN_VALUES,
+          isDisabled: BOOLEAN_VALUES,
+        },
+        // Không cho lọc/sắp xếp theo field bí mật để dò giá trị (như hash mật khẩu)
+        hiddenFields: HIDDEN_USER_FIELDS,
+        params: { status: Object.keys(USER_STATUS_FILTERS) },
+        // Sort mặc định để phân trang ổn định
+        defaultSort: { createdAt: -1 },
+      });
+
+    // Gán sau parseListQuery để ghi đè giá trị client gửi cùng tên
+    if (params.status) Object.assign(filter, USER_STATUS_FILTERS[params.status]);
+    if (searchRegex) {
+      filter.$or = [{ name: searchRegex }, { email: searchRegex }];
     }
 
-    const { filter, sort } = aqp(rest as Record<string, string>);
-    delete filter.current;
-    delete filter.pageSize;
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, {
-      role: Object.values(UserRole),
-      isActive: BOOLEAN_VALUES,
-      isDisabled: BOOLEAN_VALUES,
-    });
-    // Không cho lọc/sắp xếp theo field bí mật để dò giá trị (như hash mật khẩu)
-    for (const field of HIDDEN_USER_FIELDS) {
-      removeQueryField(filter, sort, field);
-    }
-
-    // Gán sau aqp để ghi đè giá trị client gửi cùng tên
-    if (status) Object.assign(filter, USER_STATUS_FILTERS[status]);
-    if (search) {
-      const pattern = new RegExp(escapeRegex(search), 'i');
-      filter.$or = [{ name: pattern }, { email: pattern }];
-    }
-
-    current = Number.isInteger(current) && current > 0 ? current : 1;
-    pageSize =
-      Number.isInteger(pageSize) && pageSize > 0
-        ? Math.min(pageSize, MAX_PAGE_SIZE)
-        : 10;
-    // Sort mặc định để phân trang ổn định
-    const sortOption =
-      sort && Object.keys(sort).length > 0 ? sort : { createdAt: -1 };
-
-    const totalItems = await this.userModel.countDocuments(filter);
-    const totalPages = Math.ceil(totalItems / pageSize);
-
-    const skip = (current - 1) * pageSize;
-
-    const results = await this.userModel
-      .find(filter)
-      .limit(pageSize)
-      .skip(skip)
-      .select(HIDDEN_USER_FIELDS.map((field) => `-${field}`).join(' '))
-      .sort(sortOption as any);
+    const [totalItems, results] = await Promise.all([
+      this.userModel.countDocuments(filter),
+      this.userModel
+        .find(filter)
+        .limit(size)
+        .skip(skip)
+        .select(HIDDEN_USER_FIELDS.map((field) => `-${field}`).join(' '))
+        .sort(sort as any),
+    ]);
 
     return {
       meta: {
-        current: current, //trang hiện tại
-        pageSize: pageSize, //số lượng bản ghi đã lấy
-        pages: totalPages, //tổng số trang với điều kiện query
-        total: totalItems, // tổng số phần tử (số bản ghi)
+        current: page,
+        pageSize: size,
+        pages: Math.ceil(totalItems / size),
+        total: totalItems,
       },
-      results, //kết quả query
+      results,
     };
   }
 

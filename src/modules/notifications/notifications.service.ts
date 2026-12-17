@@ -1,6 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import { Model, Types, type InsertManyOptions } from 'mongoose';
 import { DiscountType } from '../../common/enums/discount-type.enum.js';
 import { NotificationType } from '../../common/enums/notification-type.enum.js';
@@ -8,12 +7,10 @@ import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { UserRole } from '../../common/enums/user-role.enum.js';
 import {
-  MAX_PAGE_SIZE,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
   BOOLEAN_VALUES,
-  validateFilterValues,
+  validateObjectIdHelper,
 } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 import { User, UserDocument } from '../users/schemas/user.schema.js';
 import {
   Wishlist,
@@ -301,41 +298,39 @@ export class NotificationsService {
 
   async findAll(
     userId: string,
-    query: string,
+    query: Record<string, unknown>,
     current: number,
     pageSize: number,
   ) {
-    const { filter } = aqp(query);
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, {
-      isRead: BOOLEAN_VALUES,
-      type: Object.values(NotificationType),
-    });
-    delete filter.current;
-    delete filter.pageSize;
+    const { filter, page, size, skip } = parseListQuery(
+      query,
+      current,
+      pageSize,
+      {
+        allowedValues: {
+          isRead: BOOLEAN_VALUES,
+          type: Object.values(NotificationType),
+        },
+      },
+    );
     // Gán sau khi parse để user không đọc được thông báo của người khác
     filter.user = userId;
 
-    if (!current || current < 1) current = 1;
-    pageSize =
-      !pageSize || pageSize < 1 ? 10 : Math.min(pageSize, MAX_PAGE_SIZE);
-
-    const [totalItems, unreadCount] = await Promise.all([
+    const [totalItems, unreadCount, results] = await Promise.all([
       this.notificationModel.countDocuments(filter),
       this.notificationModel.countDocuments({ user: userId, isRead: false }),
+      this.notificationModel
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(size),
     ]);
-    const results = await this.notificationModel
-      .find(filter)
-      .sort({ createdAt: -1 })
-      .skip((current - 1) * pageSize)
-      .limit(pageSize);
 
     return {
       meta: {
-        current,
-        pageSize,
-        pages: Math.ceil(totalItems / pageSize),
+        current: page,
+        pageSize: size,
+        pages: Math.ceil(totalItems / size),
         total: totalItems,
       },
       unreadCount,

@@ -9,7 +9,6 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import { Model, Types } from 'mongoose';
 import {
   ProductVariant,
@@ -29,20 +28,14 @@ import {
   WishlistDocument,
 } from '../wishlist/schemas/wishlist.schema.js';
 import {
-  assertOriginalPrice,
-  escapeRegex,
-  isDuplicateKeyErrorHelper,
-  MAX_PAGE_SIZE,
-  nullFieldsToUnset,
-  readQueryString,
-  removeQueryField,
-  resolvePriceUpdate,
-  validateIdFilter,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
   BOOLEAN_VALUES,
-  validateFilterValues,
+  assertOriginalPrice,
+  isDuplicateKeyErrorHelper,
+  nullFieldsToUnset,
+  resolvePriceUpdate,
+  validateObjectIdHelper,
 } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 
 // Tình trạng kho để lọc, cùng ngưỡng với thẻ thống kê và thông báo sắp hết hàng
 const STOCK_STATUS_FILTERS: Record<string, Record<string, number>> = {
@@ -110,46 +103,31 @@ export class ProductService {
     }
   }
 
-  /** includeCost: chỉ endpoint admin mới lấy kèm giá nhập */
+  /**
+   * forAdmin: endpoint admin. Chỉ admin thấy giá nhập, lọc được sản phẩm đang ẩn
+   * và biết số biến thể; API public luôn ép isActive: true.
+   */
   async findAll(
     query: Record<string, unknown>,
     current: number,
     pageSize: number,
-    includeCost = false,
+    forAdmin = false,
   ) {
-    // search và stockStatus là tham số riêng, không đi qua aqp
-    const search = readQueryString(query, 'search');
-    const stockStatus = readQueryString(query, 'stockStatus');
-    if (
-      stockStatus !== undefined &&
-      !Object.hasOwn(STOCK_STATUS_FILTERS, stockStatus)
-    ) {
-      throw new BadRequestException('Tình trạng kho không hợp lệ');
-    }
-    const rest = { ...query };
-    delete rest.search;
-    delete rest.stockStatus;
+    const { filter, sort, searchRegex, params, page, size, skip } =
+      parseListQuery(query, current, pageSize, {
+        allowedValues: { isActive: BOOLEAN_VALUES },
+        hiddenFields: forAdmin ? [] : ['costPrice'],
+        idFields: ['category'],
+        params: { stockStatus: Object.keys(STOCK_STATUS_FILTERS) },
+      });
 
-    const { filter, sort } = aqp(rest as Record<string, string>);
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, { isActive: BOOLEAN_VALUES });
-    if (!includeCost) removeQueryField(filter, sort, 'costPrice');
-    validateIdFilter(filter, 'category');
-    delete filter.current;
-    delete filter.pageSize;
-
-    // Gán sau aqp để ghi đè giá trị client gửi cùng tên
+    // Gán sau parseListQuery để ghi đè giá trị client gửi cùng tên
     // API public chỉ trả sản phẩm đang bán, client không xem được sản phẩm ẩn
-    if (!includeCost) filter.isActive = true;
-    if (stockStatus) filter.stock = STOCK_STATUS_FILTERS[stockStatus];
-    if (search) filter.name = new RegExp(escapeRegex(search), 'i');
-
-    if (!current || current < 1) current = 1;
-    pageSize =
-      !pageSize || pageSize < 1 ? 10 : Math.min(pageSize, MAX_PAGE_SIZE);
-
-    const skip = (current - 1) * pageSize;
+    if (!forAdmin) filter.isActive = true;
+    if (params.stockStatus) {
+      filter.stock = STOCK_STATUS_FILTERS[params.stockStatus];
+    }
+    if (searchRegex) filter.name = searchRegex;
 
     // Đếm và lấy trang chạy song song. lean() trả object thuần, bỏ bước dựng
     // document Mongoose vì kết quả chỉ để trả về JSON
@@ -157,28 +135,28 @@ export class ProductService {
       this.productModel.countDocuments(filter),
       this.productModel
         .find(filter)
-        .select(includeCost ? '+costPrice' : '')
-        .limit(pageSize)
+        .select(forAdmin ? '+costPrice' : '')
+        .limit(size)
         .skip(skip)
         .sort(sort as any)
         .populate('category')
         .lean(),
     ]);
-    const totalPages = Math.ceil(totalItems / pageSize);
+    const meta = {
+      current: page,
+      pageSize: size,
+      pages: Math.ceil(totalItems / size),
+      total: totalItems,
+    };
 
-    if (!includeCost) {
-      return {
-        meta: { current, pageSize, pages: totalPages, total: totalItems },
-        results,
-      };
-    }
+    if (!forAdmin) return { meta, results };
 
     // Chỉ trang admin cần biết sản phẩm nào có biến thể
     const variantCounts = await this.countVariants(
       results.map((product) => product._id),
     );
     return {
-      meta: { current, pageSize, pages: totalPages, total: totalItems },
+      meta,
       results: results.map((product) => ({
         ...product,
         variantCount: variantCounts.get(String(product._id)) ?? 0,

@@ -1,61 +1,28 @@
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { DiscountType } from '../../common/enums/discount-type.enum.js';
 import {
-  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import { Model } from 'mongoose';
 import { CreateCouponDto } from './dto/create-coupon.dto.js';
 import { UpdateCouponDto } from './dto/update-coupon.dto.js';
 import { Coupon, CouponDocument } from './schemas/coupon.schema.js';
 import { assertCouponPeriod, toCouponBoundary } from './coupon-dates.js';
 import {
-  escapeRegex,
-  isDuplicateKeyErrorHelper,
-  MAX_PAGE_SIZE,
-  readQueryString,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
+  COUPON_STATUSES,
+  CouponStatus,
+  couponStatusFilter,
+  couponUsableFilter,
+} from './coupon-status.js';
+import {
   BOOLEAN_VALUES,
-  validateFilterValues,
+  isDuplicateKeyErrorHelper,
+  validateObjectIdHelper,
 } from '../../helpers/utils.js';
-
-const COUPON_STATUSES = ['running', 'upcoming', 'ended', 'disabled'] as const;
-type CouponStatus = (typeof COUPON_STATUSES)[number];
-
-const isCouponStatus = (value: string): value is CouponStatus =>
-  (COUPON_STATUSES as readonly string[]).includes(value);
-
-/** Điều kiện lọc theo trạng thái, cùng định nghĩa với getStats */
-const couponStatusFilter = (
-  status: CouponStatus,
-  now: Date,
-): Record<string, unknown> => {
-  switch (status) {
-    case 'running':
-      return {
-        isActive: true,
-        startDate: { $lte: now },
-        endDate: { $gt: now },
-        $expr: { $lt: ['$usedCount', '$usageLimit'] },
-      };
-    case 'upcoming':
-      return { isActive: true, startDate: { $gt: now } };
-    case 'ended':
-      return {
-        $or: [
-          { endDate: { $lte: now } },
-          { $expr: { $gte: ['$usedCount', '$usageLimit'] } },
-        ],
-      };
-    case 'disabled':
-      return { isActive: false };
-  }
-};
+import { parseListQuery } from '../../helpers/list-query.js';
 
 @Injectable()
 export class CouponService {
@@ -91,63 +58,51 @@ export class CouponService {
     current: number,
     pageSize: number,
   ) {
-    // search và status là tham số riêng, không đi qua aqp
-    const search = readQueryString(query, 'search');
-    const status = readQueryString(query, 'status');
-    if (status !== undefined && !isCouponStatus(status)) {
-      throw new BadRequestException('Trạng thái lọc không hợp lệ');
+    const { filter, sort, searchRegex, params, page, size, skip } =
+      parseListQuery(query, current, pageSize, {
+        allowedValues: {
+          isActive: BOOLEAN_VALUES,
+          discountType: Object.values(DiscountType),
+        },
+        params: { status: COUPON_STATUSES },
+        // Sort mặc định để phân trang ổn định
+        defaultSort: { createdAt: -1 },
+      });
+
+    // Gán sau parseListQuery: điều kiện trạng thái dùng $expr do server tạo
+    if (params.status) {
+      Object.assign(
+        filter,
+        couponStatusFilter(params.status as CouponStatus, new Date()),
+      );
     }
-    const rest = { ...query };
-    delete rest.search;
-    delete rest.status;
+    if (searchRegex) filter.code = searchRegex;
 
-    const { filter, sort } = aqp(rest as Record<string, string>);
-    delete filter.current;
-    delete filter.pageSize;
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, {
-      isActive: BOOLEAN_VALUES,
-      discountType: Object.values(DiscountType),
-    });
-
-    // Gán sau sanitizeQueryFilter: điều kiện trạng thái dùng $expr do server tạo
-    if (status) Object.assign(filter, couponStatusFilter(status, new Date()));
-    if (search) filter.code = new RegExp(escapeRegex(search), 'i');
-
-    current = Number.isInteger(current) && current > 0 ? current : 1;
-    pageSize =
-      Number.isInteger(pageSize) && pageSize > 0
-        ? Math.min(pageSize, MAX_PAGE_SIZE)
-        : 10;
-    // Sort mặc định để phân trang ổn định
-    const sortOption =
-      sort && Object.keys(sort).length > 0 ? sort : { createdAt: -1 };
-
-    const totalItems = await this.couponModel.countDocuments(filter);
-    const totalPages = Math.ceil(totalItems / pageSize);
-    const skip = (current - 1) * pageSize;
-    const results = await this.couponModel
-      .find(filter)
-      .limit(pageSize)
-      .skip(skip)
-      .sort(sortOption as any);
+    const [totalItems, results] = await Promise.all([
+      this.couponModel.countDocuments(filter),
+      this.couponModel
+        .find(filter)
+        .limit(size)
+        .skip(skip)
+        .sort(sort as any),
+    ]);
 
     return {
-      meta: { current, pageSize, pages: totalPages, total: totalItems },
+      meta: {
+        current: page,
+        pageSize: size,
+        pages: Math.ceil(totalItems / size),
+        total: totalItems,
+      },
       results,
     };
   }
 
   async lookup(rawCode: string) {
-    const now = new Date();
     // Cùng điều kiện với lúc tạo đơn trong orders.service
     const coupon = await this.couponModel.findOne({
       code: rawCode.trim().toUpperCase(),
-      isActive: true,
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      $expr: { $lt: ['$usedCount', '$usageLimit'] },
+      ...couponUsableFilter(new Date()),
     });
     if (!coupon) {
       throw new NotFoundException(
@@ -234,26 +189,14 @@ export class CouponService {
 
   async getStats() {
     const now = new Date();
-    // Mã đang chạy phải bật, trong thời gian hiệu lực và còn lượt dùng
-    const usable = { $expr: { $lt: ['$usedCount', '$usageLimit'] } };
+    // Cùng định nghĩa trạng thái với bộ lọc của danh sách
+    const countStatus = (status: CouponStatus) =>
+      this.couponModel.countDocuments(couponStatusFilter(status, now));
     const [total, running, upcoming, ended, usage] = await Promise.all([
       this.couponModel.countDocuments(),
-      this.couponModel.countDocuments({
-        isActive: true,
-        startDate: { $lte: now },
-        endDate: { $gt: now },
-        ...usable,
-      }),
-      this.couponModel.countDocuments({
-        isActive: true,
-        startDate: { $gt: now },
-      }),
-      this.couponModel.countDocuments({
-        $or: [
-          { endDate: { $lte: now } },
-          { $expr: { $gte: ['$usedCount', '$usageLimit'] } },
-        ],
-      }),
+      countStatus('running'),
+      countStatus('upcoming'),
+      countStatus('ended'),
       this.couponModel.aggregate<{ used: number }>([
         { $group: { _id: null, used: { $sum: '$usedCount' } } },
       ]),

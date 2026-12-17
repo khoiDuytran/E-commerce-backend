@@ -6,22 +6,17 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import { Model, Types } from 'mongoose';
 import { syncProductStockFromVariants } from '../../helpers/product-stock.js';
 import {
+  BOOLEAN_VALUES,
   assertOriginalPrice,
   isDuplicateKeyErrorHelper,
-  MAX_PAGE_SIZE,
   nullFieldsToUnset,
-  removeQueryField,
   resolvePriceUpdate,
-  validateIdFilter,
-  sanitizeQueryFilter,
   validateObjectIdHelper,
-  BOOLEAN_VALUES,
-  validateFilterValues,
 } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 import { CloudinaryService } from '../cloudinary/cloudinary.service.js';
 import { Order, OrderDocument } from '../orders/schemas/order.schema.js';
 import {
@@ -80,24 +75,29 @@ export class ProductVariantsService {
     }
   }
 
-  /** includeCost: chỉ endpoint admin mới lấy kèm giá nhập */
+  /**
+   * forAdmin: endpoint admin. Chỉ admin thấy giá nhập và biến thể đang ẩn;
+   * API public luôn ép isActive: true, kể cả sản phẩm cha.
+   */
   async findAll(
     query: Record<string, unknown>,
     current: number,
     pageSize: number,
-    includeCost = false,
+    forAdmin = false,
   ) {
-    const { filter, sort } = aqp(query as Record<string, string>);
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, { isActive: BOOLEAN_VALUES });
-    if (!includeCost) removeQueryField(filter, sort, 'costPrice');
-    validateIdFilter(filter, 'product');
-    delete filter.current;
-    delete filter.pageSize;
+    const { filter, sort, page, size, skip } = parseListQuery(
+      query,
+      current,
+      pageSize,
+      {
+        allowedValues: { isActive: BOOLEAN_VALUES },
+        hiddenFields: forAdmin ? [] : ['costPrice'],
+        idFields: ['product'],
+      },
+    );
 
     // API public chỉ trả biến thể đang bán của sản phẩm đang bán
-    if (!includeCost) {
+    if (!forAdmin) {
       filter.isActive = true;
       const activeProductIds = await this.productModel
         .find({ isActive: true })
@@ -109,23 +109,24 @@ export class ProductVariantsService {
       ];
     }
 
-    if (!current || current < 1) current = 1;
-    pageSize =
-      !pageSize || pageSize < 1 ? 10 : Math.min(pageSize, MAX_PAGE_SIZE);
-
-    const totalItems = await this.productVariantModel.countDocuments(filter);
-    const totalPages = Math.ceil(totalItems / pageSize);
-    const skip = (current - 1) * pageSize;
-    const results = await this.productVariantModel
-      .find(filter)
-      .select(includeCost ? '+costPrice' : '')
-      .limit(pageSize)
-      .skip(skip)
-      .sort(sort as any)
-      .populate('product');
+    const [totalItems, results] = await Promise.all([
+      this.productVariantModel.countDocuments(filter),
+      this.productVariantModel
+        .find(filter)
+        .select(forAdmin ? '+costPrice' : '')
+        .limit(size)
+        .skip(skip)
+        .sort(sort as any)
+        .populate('product'),
+    ]);
 
     return {
-      meta: { current, pageSize, pages: totalPages, total: totalItems },
+      meta: {
+        current: page,
+        pageSize: size,
+        pages: Math.ceil(totalItems / size),
+        total: totalItems,
+      },
       results,
     };
   }

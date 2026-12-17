@@ -30,7 +30,7 @@ export class CategoryController {
   @Public()
   @Get()
   findAll(
-    @Query() query: string,
+    @Query() query: Record<string, unknown>,
     @Query('current') current: string,
     @Query('pageSize') pageSize: string,
   ) {

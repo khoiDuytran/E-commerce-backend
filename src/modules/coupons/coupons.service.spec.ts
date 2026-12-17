@@ -100,7 +100,7 @@ describe('CouponService.findAll', () => {
       discountType: 'PERCENT',
       isActive: true,
       startDate: { $lte: NOW },
-      endDate: { $gt: NOW },
+      endDate: { $gte: NOW },
       $expr: { $lt: ['$usedCount', '$usageLimit'] },
     });
   });
@@ -109,7 +109,7 @@ describe('CouponService.findAll', () => {
     await service.findAll({ status: 'ended' }, 1, 10);
     expect(couponModel.find).toHaveBeenCalledWith({
       $or: [
-        { endDate: { $lte: NOW } },
+        { endDate: { $lt: NOW } },
         { $expr: { $gte: ['$usedCount', '$usageLimit'] } },
       ],
     });
@@ -137,5 +137,30 @@ describe('CouponService.findAll', () => {
     await service.findAll({}, 1, 5000);
     expect(chain.limit).toHaveBeenCalledWith(100);
     expect(chain.sort).toHaveBeenCalledWith({ createdAt: -1 });
+  });
+
+  it('thống kê đếm theo đúng điều kiện của bộ lọc trạng thái', async () => {
+    couponModel.aggregate = vi.fn().mockResolvedValue([{ used: 3 }]);
+    await service.getStats();
+    for (const status of ['running', 'upcoming', 'ended']) {
+      await service.findAll({ status }, 1, 10);
+    }
+    const statsFilters = couponModel.countDocuments.mock.calls
+      .slice(1, 4)
+      .map((call: unknown[]) => call[0]);
+    const listFilters = couponModel.find.mock.calls.map(
+      (call: unknown[]) => call[0],
+    );
+    expect(statsFilters).toEqual(listFilters);
+  });
+
+  it('lookup dùng cùng điều kiện "đang chạy"', async () => {
+    couponModel.findOne = vi.fn().mockResolvedValue(null);
+    await expect(service.lookup(' sale10 ')).rejects.toThrow();
+    await service.findAll({ status: 'running' }, 1, 10);
+    expect(couponModel.findOne).toHaveBeenCalledWith({
+      code: 'SALE10',
+      ...couponModel.find.mock.calls[0][0],
+    });
   });
 });

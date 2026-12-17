@@ -314,7 +314,7 @@ describe('NotificationsService', () => {
 
   describe('findAll', () => {
     it('always scopes the list to the current user', async () => {
-      await service.findAll(USER_ID, `user=${OTHER_USER_ID}` as any, 1, 10);
+      await service.findAll(USER_ID, { user: OTHER_USER_ID }, 1, 10);
 
       expect(model.countDocuments).toHaveBeenCalledWith({ user: USER_ID });
       expect(model.find).toHaveBeenCalledWith({ user: USER_ID });
@@ -323,7 +323,7 @@ describe('NotificationsService', () => {
     it('returns pagination meta and the unread count', async () => {
       model.countDocuments.mockResolvedValueOnce(15).mockResolvedValueOnce(4);
 
-      const result = await service.findAll(USER_ID, '' as any, 2, 10);
+      const result = await service.findAll(USER_ID, {}, 2, 10);
 
       expect(result.meta).toEqual({
         current: 2,

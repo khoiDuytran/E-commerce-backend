@@ -8,7 +8,6 @@ import {
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import type { ClientSession, Connection } from 'mongoose';
 import { Model, Types } from 'mongoose';
 import { DiscountType } from '../../common/enums/discount-type.enum.js';
@@ -16,15 +15,9 @@ import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
-import {
-  escapeRegex,
-  readQueryDate,
-  readQueryString,
-  removeQueryField,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
-  validateFilterValues,
-} from '../../helpers/utils.js';
+import { validateObjectIdHelper } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
+import { couponUsableFilter } from '../coupons/coupon-status.js';
 import { restockItem } from '../../helpers/product-stock.js';
 import {
   detectTransactionSupport,
@@ -111,9 +104,6 @@ interface AppliedOrderWrites {
   couponApplied: boolean;
   orderId?: string;
 }
-
-const DEFAULT_PAGE_SIZE = 10;
-const MAX_PAGE_SIZE = 100;
 
 // Thời gian chờ thêm sau expiresAt của payment VNPay trước khi tự huỷ đơn,
 // bằng thời hạn mặc định của một link thanh toán VNPay
@@ -286,61 +276,34 @@ export class OrdersService implements OnModuleInit {
     current: number,
     pageSize: number,
   ) {
-    // Khoảng ngày tạo là tham số riêng (thời điểm ISO, cận trên không tính)
-    const createdFrom = readQueryDate(query, 'createdFrom');
-    const createdTo = readQueryDate(query, 'createdTo');
-    if (createdFrom && createdTo && createdFrom >= createdTo) {
-      throw new BadRequestException('Khoảng ngày lọc không hợp lệ');
-    }
-    // Tìm theo mã đơn: escape ở server, không nhận regex do client tự viết
-    const search = readQueryString(query, 'search');
-    const rest = { ...query };
-    delete rest.search;
-    delete rest.createdFrom;
-    delete rest.createdTo;
-
-    const { filter, sort } = aqp(rest);
-    delete filter.current;
-    delete filter.pageSize;
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, {
-      status: Object.values(OrderStatus),
-      paymentStatus: Object.values(PaymentStatus),
-      paymentMethod: Object.values(PaymentMethod),
-    });
-    // Khách không được dò giá nhập bằng cách lọc/sắp xếp đơn của mình theo nó
-    removeQueryField(filter, sort, 'items.costPrice');
-
-    if (search) {
-      filter.orderCode = { $regex: escapeRegex(search), $options: 'i' };
-    }
-    if (createdFrom || createdTo) {
-      filter.createdAt = {
-        ...(createdFrom && { $gte: createdFrom }),
-        ...(createdTo && { $lt: createdTo }),
-      };
-    }
+    const { filter, sort, searchRegex, page, size, skip } = parseListQuery(
+      query,
+      current,
+      pageSize,
+      {
+        allowedValues: {
+          status: Object.values(OrderStatus),
+          paymentStatus: Object.values(PaymentStatus),
+          paymentMethod: Object.values(PaymentMethod),
+        },
+        // Khách không được dò giá nhập bằng cách lọc/sắp xếp đơn của mình theo nó
+        hiddenFields: ['items.costPrice'],
+        createdAtRange: true,
+        // Sort mặc định để phân trang ổn định
+        defaultSort: { createdAt: -1 },
+      },
+    );
+    if (searchRegex) filter.orderCode = searchRegex;
 
     // Gán SAU khi parse query để client không ghi đè được filter bắt buộc
     Object.assign(filter, baseFilter);
-
-    const page = Number.isInteger(current) && current > 0 ? current : 1;
-    const size =
-      Number.isInteger(pageSize) && pageSize > 0
-        ? Math.min(pageSize, MAX_PAGE_SIZE)
-        : DEFAULT_PAGE_SIZE;
-
-    // Sort mặc định để phân trang ổn định
-    const sortOption =
-      sort && Object.keys(sort).length > 0 ? sort : { createdAt: -1 };
 
     const [totalItems, results] = await Promise.all([
       this.orderModel.countDocuments(filter),
       this.orderModel
         .find(filter)
-        .sort(sortOption as any)
-        .skip((page - 1) * size)
+        .sort(sort as any)
+        .skip(skip)
         .limit(size)
         .populate('user', 'name email'),
     ]);
@@ -522,13 +485,9 @@ export class OrdersService implements OnModuleInit {
     if (coupon) {
       validateObjectIdHelper(coupon);
 
-      const currentTime = new Date();
       const couponDoc = await this.couponModel.findOne({
         _id: coupon,
-        isActive: true,
-        startDate: { $lte: currentTime },
-        endDate: { $gte: currentTime },
-        $expr: { $lt: ['$usedCount', '$usageLimit'] },
+        ...couponUsableFilter(new Date()),
       });
 
       if (!couponDoc) {
@@ -699,15 +658,8 @@ export class OrdersService implements OnModuleInit {
 
     const applyCoupon = async () => {
       if (coupon) {
-        const currentTime = new Date();
         const updatedCoupon = await this.couponModel.findOneAndUpdate(
-          {
-            _id: coupon,
-            isActive: true,
-            startDate: { $lte: currentTime },
-            endDate: { $gte: currentTime },
-            $expr: { $lt: ['$usedCount', '$usageLimit'] },
-          },
+          { _id: coupon, ...couponUsableFilter(new Date()) },
           { $inc: { usedCount: 1 } },
           { returnDocument: 'after', session },
         );

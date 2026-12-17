@@ -5,7 +5,6 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import aqp from 'api-query-params';
 import { Model } from 'mongoose';
 import { CreateCategoryDto } from './dto/create-category.dto.js';
 import { UpdateCategoryDto } from './dto/update-category.dto.js';
@@ -16,13 +15,11 @@ import {
   ProductDocument,
 } from '../products/schemas/product.schema.js';
 import {
-  isDuplicateKeyErrorHelper,
-  MAX_PAGE_SIZE,
-  sanitizeQueryFilter,
-  validateObjectIdHelper,
   BOOLEAN_VALUES,
-  validateFilterValues,
+  isDuplicateKeyErrorHelper,
+  validateObjectIdHelper,
 } from '../../helpers/utils.js';
+import { parseListQuery } from '../../helpers/list-query.js';
 
 @Injectable()
 export class CategoryService {
@@ -58,29 +55,34 @@ export class CategoryService {
     }
   }
 
-  async findAll(query: string, current: number, pageSize: number) {
-    const { filter, sort } = aqp(query);
-    sanitizeQueryFilter(filter);
-    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
-    validateFilterValues(filter, { isActive: BOOLEAN_VALUES });
-    delete filter.current;
-    delete filter.pageSize;
+  async findAll(
+    query: Record<string, unknown>,
+    current: number,
+    pageSize: number,
+  ) {
+    const { filter, sort, page, size, skip } = parseListQuery(
+      query,
+      current,
+      pageSize,
+      { allowedValues: { isActive: BOOLEAN_VALUES } },
+    );
 
-    if (!current || current < 1) current = 1;
-    pageSize =
-      !pageSize || pageSize < 1 ? 10 : Math.min(pageSize, MAX_PAGE_SIZE);
-
-    const totalItems = await this.categoryModel.countDocuments(filter);
-    const totalPages = Math.ceil(totalItems / pageSize);
-    const skip = (current - 1) * pageSize;
-    const results = await this.categoryModel
-      .find(filter)
-      .limit(pageSize)
-      .skip(skip)
-      .sort(sort as any);
+    const [totalItems, results] = await Promise.all([
+      this.categoryModel.countDocuments(filter),
+      this.categoryModel
+        .find(filter)
+        .limit(size)
+        .skip(skip)
+        .sort(sort as any),
+    ]);
 
     return {
-      meta: { current, pageSize, pages: totalPages, total: totalItems },
+      meta: {
+        current: page,
+        pageSize: size,
+        pages: Math.ceil(totalItems / size),
+        total: totalItems,
+      },
       results,
     };
   }
