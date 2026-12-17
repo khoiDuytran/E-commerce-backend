@@ -1,4 +1,5 @@
 import { NotificationsService } from '../notifications/notifications.service.js';
+import { DiscountType } from '../../common/enums/discount-type.enum.js';
 import {
   BadRequestException,
   ConflictException,
@@ -19,6 +20,8 @@ import {
   readQueryString,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 
 const COUPON_STATUSES = ['running', 'upcoming', 'ended', 'disabled'] as const;
@@ -102,6 +105,11 @@ export class CouponService {
     delete filter.current;
     delete filter.pageSize;
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, {
+      isActive: BOOLEAN_VALUES,
+      discountType: Object.values(DiscountType),
+    });
 
     // Gán sau sanitizeQueryFilter: điều kiện trạng thái dùng $expr do server tạo
     if (status) Object.assign(filter, couponStatusFilter(status, new Date()));

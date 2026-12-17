@@ -23,6 +23,8 @@ import {
   removeQueryField,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 import { v4 as uuidv4 } from 'uuid';
 import dayjs from 'dayjs';
@@ -279,6 +281,12 @@ export class UsersService {
     delete filter.current;
     delete filter.pageSize;
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, {
+      role: Object.values(UserRole),
+      isActive: BOOLEAN_VALUES,
+      isDisabled: BOOLEAN_VALUES,
+    });
     // Không cho lọc/sắp xếp theo field bí mật để dò giá trị (như hash mật khẩu)
     for (const field of HIDDEN_USER_FIELDS) {
       removeQueryField(filter, sort, field);

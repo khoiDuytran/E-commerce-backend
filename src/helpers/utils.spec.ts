@@ -2,6 +2,7 @@ import aqp from 'api-query-params';
 import { describe, expect, it } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
 import {
+  BOOLEAN_VALUES,
   assertOriginalPrice,
   escapeRegex,
   nullFieldsToUnset,
@@ -11,6 +12,7 @@ import {
   resolvePriceUpdate,
   sanitizeQueryFilter,
   stripUnsafeOperators,
+  validateFilterValues,
   validateIdFilter,
 } from './utils.js';
 
@@ -103,6 +105,46 @@ describe('stripUnsafeOperators', () => {
     stripUnsafeOperators(filter);
     expect(filter.name).toBeInstanceOf(RegExp);
     expect(filter.basePrice).toEqual({ $gt: 100 });
+  });
+});
+
+describe('validateFilterValues', () => {
+  const rules = {
+    status: ['PENDING', 'SHIPPING'],
+    isActive: BOOLEAN_VALUES,
+  } as const;
+
+  it.each([
+    'status=PENDING&isActive=true',
+    'status=PENDING,SHIPPING&isActive=false',
+    'status!=PENDING',
+    'isActive',
+    'other=abc',
+    'filter={"$or":[{"status":"PENDING"},{"isActive":false}]}',
+  ])('nhận %s', (query) => {
+    const { filter } = aqp(query);
+    expect(() => validateFilterValues(filter, rules)).not.toThrow();
+  });
+
+  it.each([
+    ['enum sai', 'status=XYZ'],
+    ['một giá trị sai trong danh sách', 'status=PENDING,XYZ'],
+    ['boolean sai (CastError)', 'isActive=abc'],
+    ['boolean dạng số', 'isActive=1'],
+    ['toán tử so sánh lớn hơn', 'status>A'],
+    ['giá trị sai lồng trong $or', 'filter={"$or":[{"status":"XYZ"}]}'],
+    ['toán tử lạ trong filter JSON', 'filter={"status":{"$gte":"A"}}'],
+  ])('báo 400 khi %s', (_name, query) => {
+    const { filter } = aqp(query);
+    expect(() => validateFilterValues(filter, rules)).toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('báo 400 khi Express parse tham số lặp lại thành mảng có giá trị sai', () => {
+    expect(() =>
+      validateFilterValues({ status: ['PENDING', 'XYZ'] }, rules),
+    ).toThrow(BadRequestException);
   });
 });
 

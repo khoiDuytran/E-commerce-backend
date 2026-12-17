@@ -282,6 +282,9 @@ describe('RefundsService', () => {
         service.findAllForAdmin({ paymentMethod: 'CASH' }, 1, 10),
       ).rejects.toThrow(BadRequestException);
       await expect(
+        service.findAllForAdmin({ status: 'DONE' }, 1, 10),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
         service.findAllForAdmin(
           { createdFrom: '2026-12-08', createdTo: '2026-12-01' },
           1,

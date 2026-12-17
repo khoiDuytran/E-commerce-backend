@@ -90,6 +90,14 @@ describe('ProductService.findAll', () => {
     expect(productModel.find).toHaveBeenCalledWith({ stock: { $lte: 0 } });
   });
 
+  it('báo 400 khi isActive không phải boolean, thay vì CastError 500', async () => {
+    const { service, productModel } = setupList();
+    await expect(
+      service.findAll({ isActive: 'abc' }, 1, 10, true),
+    ).rejects.toThrow(BadRequestException);
+    expect(productModel.find).not.toHaveBeenCalled();
+  });
+
   it('báo 400 khi tình trạng kho sai', async () => {
     const { service, productModel } = setupList();
     await expect(

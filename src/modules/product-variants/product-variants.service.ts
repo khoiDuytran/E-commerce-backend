@@ -19,6 +19,8 @@ import {
   validateIdFilter,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 import { CloudinaryService } from '../cloudinary/cloudinary.service.js';
 import { Order, OrderDocument } from '../orders/schemas/order.schema.js';
@@ -87,6 +89,8 @@ export class ProductVariantsService {
   ) {
     const { filter, sort } = aqp(query as Record<string, string>);
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, { isActive: BOOLEAN_VALUES });
     if (!includeCost) removeQueryField(filter, sort, 'costPrice');
     validateIdFilter(filter, 'product');
     delete filter.current;

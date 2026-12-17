@@ -20,6 +20,8 @@ import {
   MAX_PAGE_SIZE,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 
 @Injectable()
@@ -59,6 +61,8 @@ export class CategoryService {
   async findAll(query: string, current: number, pageSize: number) {
     const { filter, sort } = aqp(query);
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, { isActive: BOOLEAN_VALUES });
     delete filter.current;
     delete filter.pageSize;
 

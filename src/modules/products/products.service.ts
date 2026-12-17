@@ -40,6 +40,8 @@ import {
   validateIdFilter,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 
 // Tình trạng kho để lọc, cùng ngưỡng với thẻ thống kê và thông báo sắp hết hàng
@@ -130,6 +132,8 @@ export class ProductService {
 
     const { filter, sort } = aqp(rest as Record<string, string>);
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, { isActive: BOOLEAN_VALUES });
     if (!includeCost) removeQueryField(filter, sort, 'costPrice');
     validateIdFilter(filter, 'category');
     delete filter.current;

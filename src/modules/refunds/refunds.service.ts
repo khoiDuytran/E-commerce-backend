@@ -25,6 +25,7 @@ import {
   readQueryString,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 import { restockItem } from '../../helpers/product-stock.js';
 import { Order, OrderDocument } from '../orders/schemas/order.schema.js';
@@ -134,6 +135,8 @@ export class RefundsService implements OnModuleInit {
 
     const { filter, sort } = aqp(rest);
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, { status: Object.values(RefundStatus) });
     delete filter.current;
     delete filter.pageSize;
 

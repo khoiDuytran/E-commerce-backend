@@ -105,6 +105,57 @@ export function sanitizeQueryFilter(filter: unknown): void {
   assertNoRegexFilter(filter);
 }
 
+export const BOOLEAN_VALUES = [true, false] as const;
+
+// Toán tử so sánh giá trị được phép trên field enum/boolean
+const VALUE_OPERATORS = new Set(['$in', '$nin', '$ne', '$eq']);
+
+/**
+ * Kiểm tra giá trị lọc của các field enum/boolean trong filter do aqp parse từ URL,
+ * kể cả trong $or/$and của tham số `filter` JSON. Giá trị sai trả 400 thay vì
+ * danh sách rỗng âm thầm hoặc CastError 500 (như `isActive=abc`).
+ * Nhận giá trị đơn, mảng, $in/$nin/$ne/$eq và $exists.
+ */
+export function validateFilterValues(
+  filter: unknown,
+  allowed: Record<string, readonly unknown[]>,
+): void {
+  const reject = (key: string) =>
+    new BadRequestException(`Giá trị lọc ${key} không hợp lệ`);
+
+  const assertValues = (key: string, value: unknown): void => {
+    const values: unknown[] = [];
+    if (Array.isArray(value)) {
+      values.push(...value);
+    } else if (Object.prototype.toString.call(value) === '[object Object]') {
+      for (const [op, operand] of Object.entries(value as object)) {
+        if (op === '$exists') continue;
+        if (!VALUE_OPERATORS.has(op)) throw reject(key);
+        if (Array.isArray(operand)) values.push(...operand);
+        else values.push(operand);
+      }
+    } else {
+      values.push(value);
+    }
+    if (!values.every((item) => allowed[key].includes(item))) {
+      throw reject(key);
+    }
+  };
+
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (Object.prototype.toString.call(node) !== '[object Object]') return;
+    for (const [key, value] of Object.entries(node as object)) {
+      if (Object.hasOwn(allowed, key)) assertValues(key, value);
+      else if (key.startsWith('$')) walk(value);
+    }
+  };
+  walk(filter);
+}
+
 /** Escape ký tự đặc biệt để chuỗi người dùng gõ được so khớp nguyên văn trong regex */
 export function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

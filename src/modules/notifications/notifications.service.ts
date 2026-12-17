@@ -11,6 +11,8 @@ import {
   MAX_PAGE_SIZE,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 import { User, UserDocument } from '../users/schemas/user.schema.js';
 import {
@@ -305,6 +307,11 @@ export class NotificationsService {
   ) {
     const { filter } = aqp(query);
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, {
+      isRead: BOOLEAN_VALUES,
+      type: Object.values(NotificationType),
+    });
     delete filter.current;
     delete filter.pageSize;
     // Gán sau khi parse để user không đọc được thông báo của người khác

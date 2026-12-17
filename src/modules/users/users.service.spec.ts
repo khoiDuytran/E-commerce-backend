@@ -91,6 +91,20 @@ describe('UsersService.findAll', () => {
     );
     expect(userModel.find).not.toHaveBeenCalled();
   });
+
+  it('báo 400 khi role hoặc boolean sai, nhận giá trị đúng', async () => {
+    const { service, userModel } = setupList();
+    for (const query of [{ role: 'ROOT' }, { isDisabled: 'maybe' }]) {
+      await expect(service.findAll(query, 1, 10)).rejects.toThrow(
+        BadRequestException,
+      );
+    }
+    await service.findAll({ role: 'ADMIN', isActive: 'false' }, 1, 10);
+    expect(userModel.find.mock.calls[0][0]).toEqual({
+      role: 'ADMIN',
+      isActive: false,
+    });
+  });
 });
 
 describe('UsersService quên mật khẩu', () => {

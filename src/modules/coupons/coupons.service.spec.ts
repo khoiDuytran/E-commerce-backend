@@ -128,6 +128,12 @@ describe('CouponService.findAll', () => {
     await expect(service.findAll({ status: 'xyz' }, 1, 10)).rejects.toThrow(
       BadRequestException,
     );
+    await expect(
+      service.findAll({ discountType: 'HALF' }, 1, 10),
+    ).rejects.toThrow(BadRequestException);
+    await expect(service.findAll({ isActive: 'yes' }, 1, 10)).rejects.toThrow(
+      BadRequestException,
+    );
     await service.findAll({}, 1, 5000);
     expect(chain.limit).toHaveBeenCalledWith(100);
     expect(chain.sort).toHaveBeenCalledWith({ createdAt: -1 });

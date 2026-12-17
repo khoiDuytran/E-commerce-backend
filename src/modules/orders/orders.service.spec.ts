@@ -203,6 +203,24 @@ describe('OrdersService', () => {
       expect(orderModel.find).not.toHaveBeenCalled();
     });
 
+    it('lọc nhiều trạng thái hợp lệ, báo 400 khi enum sai', async () => {
+      mockList();
+      await service.findAll(USER_ID, { status: 'PENDING,SHIPPING' }, 1, 10);
+      expect(orderModel.find).toHaveBeenCalledWith({
+        status: { $in: ['PENDING', 'SHIPPING'] },
+        user: USER_ID,
+      });
+      for (const query of [
+        { status: 'XYZ' },
+        { paymentStatus: 'PAID_TWICE' },
+        { paymentMethod: 'CASH' },
+      ]) {
+        await expect(
+          service.findAllForAdmin(UserRole.ADMIN, query, 1, 10),
+        ).rejects.toThrow(BadRequestException);
+      }
+    });
+
     it('vẫn lọc đúng mã đơn chính xác không dùng regex', async () => {
       mockList();
       await service.findAllForAdmin(

@@ -23,6 +23,7 @@ import {
   removeQueryField,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 import { restockItem } from '../../helpers/product-stock.js';
 import {
@@ -302,6 +303,12 @@ export class OrdersService implements OnModuleInit {
     delete filter.current;
     delete filter.pageSize;
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, {
+      status: Object.values(OrderStatus),
+      paymentStatus: Object.values(PaymentStatus),
+      paymentMethod: Object.values(PaymentMethod),
+    });
     // Khách không được dò giá nhập bằng cách lọc/sắp xếp đơn của mình theo nó
     removeQueryField(filter, sort, 'items.costPrice');
 

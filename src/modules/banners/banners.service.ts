@@ -13,12 +13,15 @@ import {
   readQueryString,
   sanitizeQueryFilter,
   validateObjectIdHelper,
+  BOOLEAN_VALUES,
+  validateFilterValues,
 } from '../../helpers/utils.js';
 import { CreateBannerDto } from './dto/create-banner.dto.js';
 import { UpdateBannerDto } from './dto/update-banner.dto.js';
 import {
   Banner,
   BannerDocument,
+  BANNER_MEDIA_TYPES,
   BannerMediaType,
 } from './schemas/banner.schema.js';
 
@@ -67,6 +70,8 @@ export class BannersService {
 
     const { filter, sort } = aqp(rest as Record<string, string>);
     sanitizeQueryFilter(filter);
+    // Giá trị enum/boolean sai trả 400 thay vì danh sách rỗng hoặc CastError
+    validateFilterValues(filter, { isActive: BOOLEAN_VALUES, mediaType: BANNER_MEDIA_TYPES });
     delete filter.current;
     delete filter.pageSize;
     if (search) filter.title = new RegExp(escapeRegex(search), 'i');
