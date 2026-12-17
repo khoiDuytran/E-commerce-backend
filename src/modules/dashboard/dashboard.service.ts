@@ -21,6 +21,24 @@ const createdIn = ({ from, to }: DateRange) => ({
   ],
 });
 
+const STATUS_ORDER: string[] = Object.values(OrderStatus);
+
+/**
+ * Số đơn theo trạng thái, xếp theo thứ tự vòng đời khai báo trong OrderStatus.
+ * $group không trả kết quả theo thứ tự cố định, nên không sắp thì biểu đồ đổi
+ * chỗ giữa các lần tải. Trạng thái không có trong enum (dữ liệu cũ) xếp cuối
+ * theo tên thay vì bị bỏ.
+ */
+export const toStatusDistribution = (statusMap: Record<string, number>) => {
+  const rank = (status: string) => {
+    const index = STATUS_ORDER.indexOf(status);
+    return index === -1 ? STATUS_ORDER.length : index;
+  };
+  return Object.entries(statusMap)
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([status, count]) => ({ status, count }));
+};
+
 /** Accumulator $sum có điều kiện: cộng value với các đơn thoả cond */
 const sumIf = (cond: unknown, value: unknown) => ({
   $sum: { $cond: [cond, value, 0] },
@@ -301,10 +319,7 @@ export class DashboardService {
       },
       charts: {
         revenueLast7Days,
-        statusDistribution: Object.entries(statusMap).map(([status, count]) => ({
-          status,
-          count,
-        })),
+        statusDistribution: toStatusDistribution(statusMap),
       },
       topSellingProducts,
       recentPendingOrders,
