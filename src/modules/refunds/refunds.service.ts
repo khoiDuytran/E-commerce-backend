@@ -20,6 +20,9 @@ import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import { RefundStatus } from '../../common/enums/refund-status.enum.js';
 import {
+  escapeRegex,
+  readQueryDate,
+  readQueryString,
   stripUnsafeOperators,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
@@ -117,11 +120,32 @@ export class RefundsService implements OnModuleInit {
     pageSize?: number,
     populateUser = false,
   ) {
-    const { filter, sort } = aqp(query);
+    // Tham số riêng, không đi qua aqp: tìm mã đơn và khoảng ngày gửi yêu cầu
+    const search = readQueryString(query, 'search');
+    const createdFrom = readQueryDate(query, 'createdFrom');
+    const createdTo = readQueryDate(query, 'createdTo');
+    if (createdFrom && createdTo && createdFrom >= createdTo) {
+      throw new BadRequestException('Khoảng ngày lọc không hợp lệ');
+    }
+    const rest = { ...query };
+    for (const key of ['search', 'createdFrom', 'createdTo', 'paymentMethod']) {
+      delete rest[key];
+    }
+
+    const { filter, sort } = aqp(rest);
     stripUnsafeOperators(filter);
     delete filter.current;
     delete filter.pageSize;
 
+    if (search) filter.orderCode = new RegExp(escapeRegex(search), 'i');
+    if (createdFrom || createdTo) {
+      filter.createdAt = {
+        ...(createdFrom && { $gte: createdFrom }),
+        ...(createdTo && { $lt: createdTo }),
+      };
+    }
+
+    // Gán SAU khi parse query để client không ghi đè được filter bắt buộc
     Object.assign(filter, baseFilter);
 
     const page =
@@ -252,6 +276,22 @@ export class RefundsService implements OnModuleInit {
   }
 
   /**
+   * Id các đơn có yêu cầu hoàn và thanh toán bằng phương thức đã chọn. Lấy theo
+   * Payment như cột "Thanh toán" của bảng; chỉ xét đơn có refund nên tập nhỏ.
+   */
+  private async orderIdsPaidBy(
+    paymentMethod: PaymentMethod,
+  ): Promise<Types.ObjectId[]> {
+    const refundOrderIds: Types.ObjectId[] =
+      await this.refundModel.distinct('orderId');
+    const payments = await this.paymentModel
+      .find({ orderId: { $in: refundOrderIds }, paymentMethod })
+      .select('orderId')
+      .lean();
+    return payments.map((payment) => payment.orderId);
+  }
+
+  /**
    * Kèm phương thức thanh toán để admin biết bước hoàn tiền sẽ gọi VNPay
    * hay phải tự hoàn tay (COD), và thông tin khách đã gửi yêu cầu.
    */
@@ -260,7 +300,18 @@ export class RefundsService implements OnModuleInit {
     current?: number,
     pageSize?: number,
   ) {
-    const page = await this.paginate({}, query, current, pageSize, true);
+    const paymentMethod = readQueryString(query, 'paymentMethod');
+    if (
+      paymentMethod !== undefined &&
+      !Object.values(PaymentMethod).includes(paymentMethod as PaymentMethod)
+    ) {
+      throw new BadRequestException('Phương thức thanh toán không hợp lệ');
+    }
+    const baseFilter = paymentMethod
+      ? { orderId: { $in: await this.orderIdsPaidBy(paymentMethod as PaymentMethod) } }
+      : {};
+
+    const page = await this.paginate(baseFilter, query, current, pageSize, true);
     const orderIds = page.results.map((refund) => refund.orderId?._id ?? refund.orderId);
     const payments = await this.paymentModel
       .find({ orderId: { $in: orderIds } })

@@ -225,6 +225,87 @@ describe('RefundsService', () => {
     },
   );
 
+  describe('danh sách có bộ lọc', () => {
+    const mockList = (payments: unknown[] = []) => {
+      // Query của Mongoose vừa gọi nối tiếp được vừa await được: dùng Promise thật
+      const chain = Object.assign(Promise.resolve([]), {
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        populate: vi.fn().mockReturnThis(),
+      });
+      refundModel.find = vi.fn().mockReturnValue(chain);
+      refundModel.countDocuments = vi.fn().mockResolvedValue(0);
+      refundModel.distinct = vi.fn().mockResolvedValue(['o1', 'o2', 'o3']);
+      paymentModel.find = vi.fn().mockReturnValue({
+        select: () => ({ lean: () => Promise.resolve(payments) }),
+      });
+    };
+
+    it('tìm mã đơn có escape và lọc khoảng ngày', async () => {
+      mockList();
+      await service.findAllForAdmin(
+        {
+          search: 'ORD-(1',
+          createdFrom: '2026-12-01T00:00:00+07:00',
+          createdTo: '2026-12-08T00:00:00+07:00',
+          status: 'REQUESTED',
+        },
+        1,
+        10,
+      );
+      expect(refundModel.find).toHaveBeenCalledWith({
+        status: 'REQUESTED',
+        orderCode: /ORD-\(1/i,
+        createdAt: {
+          $gte: new Date('2026-11-30T17:00:00Z'),
+          $lt: new Date('2026-12-07T17:00:00Z'),
+        },
+      });
+    });
+
+    it('lọc theo phương thức thanh toán qua Payment của các đơn có refund', async () => {
+      mockList([{ orderId: 'o2' }]);
+      await service.findAllForAdmin({ paymentMethod: 'VNPAY' }, 1, 10);
+      expect(paymentModel.find).toHaveBeenCalledWith({
+        orderId: { $in: ['o1', 'o2', 'o3'] },
+        paymentMethod: 'VNPAY',
+      });
+      expect(refundModel.find).toHaveBeenCalledWith({
+        orderId: { $in: ['o2'] },
+      });
+    });
+
+    it('báo 400 khi phương thức hoặc khoảng ngày sai', async () => {
+      mockList();
+      await expect(
+        service.findAllForAdmin({ paymentMethod: 'CASH' }, 1, 10),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.findAllForAdmin(
+          { createdFrom: '2026-12-08', createdTo: '2026-12-01' },
+          1,
+          10,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(refundModel.find).not.toHaveBeenCalled();
+    });
+
+    it('khách lọc ngày vẫn chỉ trong refund của mình', async () => {
+      mockList();
+      await service.findAllForUser(
+        'user-1',
+        { userId: 'user-khac', createdFrom: '2026-12-01' },
+        1,
+        10,
+      );
+      expect(refundModel.find).toHaveBeenCalledWith({
+        userId: 'user-1',
+        createdAt: { $gte: new Date('2026-12-01T00:00:00Z') },
+      });
+    });
+  });
+
   describe('create', () => {
     const deliveredOrder = {
       _id: 'order-1',
