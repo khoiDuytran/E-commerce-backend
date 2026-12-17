@@ -55,3 +55,6 @@ pids
 
 # Diagnostic reports (https://nodejs.org/api/report.html)
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# File cache của tsc incremental, sinh lại mỗi lần build
+*.tsbuildinfo
