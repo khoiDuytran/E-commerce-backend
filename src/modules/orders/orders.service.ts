@@ -17,7 +17,12 @@ import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import { validateObjectIdHelper } from '../../helpers/utils.js';
-import { restockItem, sessionArgs } from '../../helpers/product-stock.js';
+import { restockItem } from '../../helpers/product-stock.js';
+import {
+  detectTransactionSupport,
+  runInTransaction,
+  sessionArgs,
+} from '../../helpers/transaction.js';
 
 // select: false chỉ áp dụng cho query; đơn vừa tạo trả về cho khách phải tự bỏ giá vốn
 const hideItemCosts = (order: OrderDocument) => {
@@ -159,9 +164,9 @@ export class OrdersService implements OnModuleInit {
   async onModuleInit() {
     if (!this.connection?.db) return;
     try {
-      const hello = await this.connection.db.admin().command({ hello: 1 });
-      this.transactionsSupported =
-        Boolean(hello.setName) || hello.msg === 'isdbgrid';
+      this.transactionsSupported = await detectTransactionSupport(
+        this.connection,
+      );
     } catch (error) {
       this.logger.error(
         'Không kiểm tra được MongoDB có hỗ trợ transaction hay không',
@@ -170,7 +175,7 @@ export class OrdersService implements OnModuleInit {
     }
     if (!this.transactionsSupported) {
       this.logger.warn(
-        'MongoDB không phải replica set: tạo đơn dùng hoàn tác thủ công thay cho transaction',
+        'MongoDB không phải replica set: các thao tác nhiều bước (đơn hàng, thanh toán, hoàn tiền) dùng hoàn tác thủ công thay cho transaction',
       );
     }
   }
@@ -212,9 +217,7 @@ export class OrdersService implements OnModuleInit {
   private runInTransaction<T>(
     work: (session?: ClientSession) => Promise<T>,
   ): Promise<T> {
-    return this.connection && this.transactionsSupported
-      ? this.connection.transaction((session) => work(session))
-      : work();
+    return runInTransaction(this.connection, this.transactionsSupported, work);
   }
 
   /**

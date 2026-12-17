@@ -1,4 +1,5 @@
 import { ClientSession, Model, Types } from 'mongoose';
+import { sessionArgs } from './transaction.js';
 import type { ProductDocument } from '../modules/products/schemas/product.schema.js';
 import type { ProductVariantDocument } from '../modules/product-variants/schemas/product-variant.schema.js';
 
@@ -35,11 +36,6 @@ export const syncProductStockFromVariants = async (
  * Biến thể: cộng ở biến thể, và cộng vào tổng của sản phẩm nếu biến thể đang bật
  * (biến thể tắt hoặc đã xoá không nằm trong tổng). soldCount luôn ở sản phẩm.
  */
-/** Tuỳ chọn session; không có thì không thêm đối số để lời gọi giữ nguyên như cũ */
-export const sessionArgs = (
-  session?: ClientSession,
-): [{ session: ClientSession }] | [] => (session ? [{ session }] : []);
-
 export const restockItem = async (
   productModel: Model<ProductDocument>,
   variantModel: Model<ProductVariantDocument>,

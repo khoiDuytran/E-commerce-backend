@@ -1,4 +1,8 @@
-import { BadGatewayException, BadRequestException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  BadRequestException,
+  InternalServerErrorException,
+} from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
@@ -220,6 +224,273 @@ describe('RefundsService', () => {
       expect(orderModel.findByIdAndUpdate).not.toHaveBeenCalled();
     },
   );
+
+  describe('create', () => {
+    const deliveredOrder = {
+      _id: 'order-1',
+      user: USER_ID,
+      orderCode: 'ORD-1',
+      total: 100000,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+    };
+    const dto = { orderCode: 'ORD-1', reason: 'Lỗi', description: 'x' } as any;
+
+    beforeEach(() => {
+      orderModel.findOne.mockResolvedValue(deliveredOrder);
+      orderModel.findOneAndUpdate = vi.fn().mockResolvedValue(deliveredOrder);
+      orderModel.updateOne = vi
+        .fn()
+        .mockReturnValue({ catch: vi.fn().mockResolvedValue({}) });
+      refundModel.findOne.mockResolvedValue(null);
+      refundModel.create.mockImplementation(async (docs: unknown[]) =>
+        docs.map((doc) => ({ ...(doc as object), _id: REFUND_ID })),
+      );
+    });
+
+    it('chuyển đơn có điều kiện sang RETURN_REQUESTED rồi tạo yêu cầu hoàn', async () => {
+      const refund = await service.create(USER_ID, dto);
+
+      expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: 'order-1',
+          status: OrderStatus.DELIVERED,
+          paymentStatus: PaymentStatus.PAID,
+        },
+        { status: OrderStatus.RETURN_REQUESTED },
+        {},
+      );
+      expect(refund).toEqual(
+        expect.objectContaining({ orderId: 'order-1', refundAmount: 100000 }),
+      );
+      expect(notificationsService.notifyAdminsRefundRequested).toHaveBeenCalled();
+    });
+
+    it('thua request khác (đơn vừa đổi trạng thái) thì không tạo yêu cầu hoàn', async () => {
+      orderModel.findOneAndUpdate.mockResolvedValue(null);
+
+      await expect(service.create(USER_ID, dto)).rejects.toThrow(
+        BadRequestException,
+      );
+
+      expect(refundModel.create).not.toHaveBeenCalled();
+      expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+    });
+
+    it('trùng yêu cầu (index unique) thì trả đơn về DELIVERED và báo lỗi rõ', async () => {
+      refundModel.create.mockRejectedValue(
+        Object.assign(new Error('E11000'), { code: 11000 }),
+      );
+
+      await expect(service.create(USER_ID, dto)).rejects.toThrow(
+        'Đơn hàng đã có yêu cầu hoàn',
+      );
+
+      expect(orderModel.updateOne).toHaveBeenCalledWith(
+        { _id: 'order-1', status: OrderStatus.RETURN_REQUESTED },
+        { status: OrderStatus.DELIVERED },
+      );
+      expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('với transaction (replica set)', () => {
+    const SESSION = { id: 'session' };
+    let connection: any;
+    let txService: RefundsService;
+    let events: string[];
+
+    beforeEach(async () => {
+      events = [];
+      connection = {
+        db: {
+          admin: () => ({
+            command: vi.fn().mockResolvedValue({ setName: 'rs0' }),
+          }),
+        },
+        transaction: vi.fn(async (fn: (session: unknown) => unknown) => {
+          events.push('begin');
+          const result = await fn(SESSION);
+          events.push('commit');
+          return result;
+        }),
+      };
+      notificationsService.notifyOrderStatus.mockImplementation(async () => {
+        events.push('notify');
+      });
+      vnpayService.refund.mockImplementation(async () => {
+        events.push('vnpay');
+        return { vnp_ResponseCode: '00' };
+      });
+      txService = new RefundsService(
+        refundModel,
+        orderModel,
+        paymentModel,
+        productModel,
+        variantModel,
+        vnpayService,
+        notificationsService,
+        connection,
+      );
+      await txService.onModuleInit();
+    });
+
+    it('nhận hàng trả: đổi trạng thái refund, đơn và cộng kho trong cùng một session', async () => {
+      mockRefund(RefundStatus.APPROVED);
+      orderModel.findByIdAndUpdate.mockResolvedValue({
+        _id: 'order-1',
+        items: [{ product: 'p1', quantity: 2 }],
+      });
+
+      await txService.update(REFUND_ID, { status: RefundStatus.RECEIVED });
+
+      expect(connection.transaction).toHaveBeenCalledOnce();
+      expect(refundModel.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: REFUND_ID, status: RefundStatus.APPROVED },
+        expect.anything(),
+        { returnDocument: 'after', session: SESSION },
+      );
+      expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith(
+        'order-1',
+        { status: OrderStatus.RETURN_RECEIVED },
+        { session: SESSION },
+      );
+      expect(productModel.findByIdAndUpdate).toHaveBeenCalledWith(
+        'p1',
+        { $inc: { stock: 2, soldCount: -2 } },
+        { session: SESSION },
+      );
+      expect(events).toEqual(['begin', 'commit', 'notify']);
+    });
+
+    it('cộng kho lỗi thì để transaction huỷ, không báo khách', async () => {
+      mockRefund(RefundStatus.APPROVED);
+      orderModel.findByIdAndUpdate.mockResolvedValue({
+        items: [{ product: 'p1', quantity: 2 }],
+      });
+      productModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        txService.update(REFUND_ID, { status: RefundStatus.RECEIVED }),
+      ).rejects.toThrow('db down');
+
+      expect(events).not.toContain('commit');
+      expect(events).not.toContain('notify');
+    });
+
+    it('hoàn tiền COD: refund, đơn và payment trong cùng một session', async () => {
+      mockRefund(RefundStatus.RECEIVED);
+      paymentModel.findOne.mockResolvedValue({
+        paymentMethod: PaymentMethod.COD,
+        status: PaymentTransactionStatus.SUCCESS,
+      });
+
+      await txService.update(REFUND_ID, { status: RefundStatus.REFUNDED });
+
+      expect(connection.transaction).toHaveBeenCalledOnce();
+      expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith(
+        'order-1',
+        { status: OrderStatus.REFUNDED, paymentStatus: PaymentStatus.REFUNDED },
+        { session: SESSION },
+      );
+      expect(paymentModel.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.anything(),
+        { status: PaymentTransactionStatus.REFUNDED },
+        { session: SESSION },
+      );
+    });
+
+    it('hoàn tiền VNPay: giành trạng thái trước, gọi VNPay ngoài transaction, rồi ghi đơn trong transaction', async () => {
+      mockRefund(RefundStatus.RECEIVED);
+      paymentModel.findOne.mockResolvedValue(vnpayPayment());
+      orderModel.findByIdAndUpdate.mockResolvedValue({
+        _id: 'order-1',
+        user: USER_ID,
+        orderCode: 'ORD-1',
+      });
+
+      await txService.update(REFUND_ID, { status: RefundStatus.REFUNDED });
+
+      // Giành trạng thái không dùng session: phải commit trước khi gọi VNPay
+      expect(refundModel.findOneAndUpdate.mock.calls[0][2]).toEqual({
+        returnDocument: 'after',
+      });
+      // VNPay không bao giờ nằm trong transaction (có thể bị chạy lại)
+      expect(events).toEqual(['vnpay', 'begin', 'commit', 'notify']);
+      expect(refundModel.updateOne).toHaveBeenCalledWith(
+        { _id: REFUND_ID },
+        { gatewayResponse: { vnp_ResponseCode: '00' } },
+        { session: SESSION },
+      );
+      expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith(
+        'order-1',
+        { status: OrderStatus.REFUNDED, paymentStatus: PaymentStatus.REFUNDED },
+        { session: SESSION },
+      );
+    });
+
+    it('VNPay đã hoàn tiền mà ghi đơn lỗi: không trả refund về trạng thái cũ (tránh hoàn 2 lần), báo lỗi rõ', async () => {
+      mockRefund(RefundStatus.RECEIVED);
+      paymentModel.findOne.mockResolvedValue(vnpayPayment());
+      orderModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        txService.update(REFUND_ID, { status: RefundStatus.REFUNDED }),
+      ).rejects.toThrow(InternalServerErrorException);
+
+      // updateOne chỉ được gọi để lưu gatewayResponse, không có lệnh trả trạng thái
+      expect(refundModel.updateOne).not.toHaveBeenCalledWith(
+        { _id: REFUND_ID },
+        expect.objectContaining({ status: RefundStatus.RECEIVED }),
+      );
+      expect(events).not.toContain('notify');
+    });
+
+    it('VNPay từ chối thì trả trạng thái về, không mở transaction ghi đơn', async () => {
+      mockRefund(RefundStatus.RECEIVED);
+      paymentModel.findOne.mockResolvedValue(vnpayPayment());
+      vnpayService.refund.mockRejectedValue(new Error('rejected'));
+
+      await expect(
+        txService.update(REFUND_ID, { status: RefundStatus.REFUNDED }),
+      ).rejects.toThrow(BadGatewayException);
+
+      expect(connection.transaction).not.toHaveBeenCalled();
+      expect(refundModel.updateOne).toHaveBeenCalledWith(
+        { _id: REFUND_ID },
+        { status: RefundStatus.RECEIVED, $unset: { refundedAt: 1 } },
+      );
+    });
+
+    it('tạo yêu cầu hoàn: chuyển đơn và tạo refund trong cùng một session', async () => {
+      const order = {
+        _id: 'order-1',
+        user: USER_ID,
+        orderCode: 'ORD-1',
+        total: 100000,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+      };
+      orderModel.findOne.mockResolvedValue(order);
+      orderModel.findOneAndUpdate = vi.fn().mockResolvedValue(order);
+      orderModel.updateOne = vi.fn();
+      refundModel.findOne.mockResolvedValue(null);
+      refundModel.create.mockImplementation(async (docs: unknown[]) => docs);
+
+      await txService.create(USER_ID, {
+        orderCode: 'ORD-1',
+        reason: 'Lỗi',
+      } as any);
+
+      expect(orderModel.findOneAndUpdate.mock.calls[0][2]).toEqual({
+        session: SESSION,
+      });
+      expect(refundModel.create.mock.calls[0][1]).toEqual({ session: SESSION });
+      // Có transaction thì không tự hoàn tác bằng tay
+      expect(orderModel.updateOne).not.toHaveBeenCalled();
+      expect(events).toEqual(['begin', 'commit', 'notify']);
+    });
+  });
 
   it('does not call VNPay for a COD refund', async () => {
     mockRefund(RefundStatus.RECEIVED);

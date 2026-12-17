@@ -109,6 +109,27 @@ describe('PaymentsService', () => {
   });
 
   describe('VNPay IPN', () => {
+    const CLOSED = {
+      $nin: [
+        OrderStatus.CANCELLED,
+        OrderStatus.DELIVERY_FAILED,
+        OrderStatus.REFUNDED,
+      ],
+    };
+    // Điều kiện ghi payment: chưa có kết quả cuối
+    const NOT_FINAL = {
+      $nin: [
+        PaymentTransactionStatus.SUCCESS,
+        PaymentTransactionStatus.REFUNDED,
+      ],
+    };
+
+    beforeEach(() => {
+      paymentModel.updateOne = vi
+        .fn()
+        .mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
+    });
+
     it('rejects an invalid signature without touching data', async () => {
       vnpayService.verifyResponse.mockReturnValue(false);
       const result = await service.handleVnpayIpn(successQuery);
@@ -117,19 +138,19 @@ describe('PaymentsService', () => {
     });
 
     it('rejects a mismatched amount', async () => {
-      const payment = makePayment();
-      paymentModel.findOne.mockResolvedValue(payment);
+      paymentModel.findOne.mockResolvedValue(makePayment());
       const result = await service.handleVnpayIpn({
         ...successQuery,
         vnp_Amount: '100',
       });
       expect(result.RspCode).toBe('04');
-      expect(payment.save).not.toHaveBeenCalled();
+      expect(paymentModel.updateOne).not.toHaveBeenCalled();
     });
 
     it('accepts legacy fractional amounts without float mismatch', async () => {
-      const payment = makePayment({ amount: 84999.15000000001 });
-      paymentModel.findOne.mockResolvedValue(payment);
+      paymentModel.findOne.mockResolvedValue(
+        makePayment({ amount: 84999.15000000001 }),
+      );
       orderModel.findOneAndUpdate.mockResolvedValue({ _id: 'order-1' });
       const result = await service.handleVnpayIpn({
         ...successQuery,
@@ -139,28 +160,29 @@ describe('PaymentsService', () => {
     });
 
     it('marks an open order as paid', async () => {
-      const payment = makePayment();
-      paymentModel.findOne.mockResolvedValue(payment);
+      paymentModel.findOne.mockResolvedValue(makePayment());
       const before = { _id: 'order-1', paymentStatus: PaymentStatus.UNPAID };
       orderModel.findOneAndUpdate.mockResolvedValue(before);
 
       const result = await service.handleVnpayIpn(successQuery);
 
       expect(result.RspCode).toBe('00');
-      expect(payment.status).toBe(PaymentTransactionStatus.SUCCESS);
       expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
-          _id: 'order-1',
-          status: {
-            $nin: [
-              OrderStatus.CANCELLED,
-              OrderStatus.DELIVERY_FAILED,
-              OrderStatus.REFUNDED,
-            ],
-          },
-        },
+        { _id: 'order-1', status: CLOSED },
         { paymentStatus: PaymentStatus.PAID },
         { returnDocument: 'before' },
+      );
+      expect(paymentModel.updateOne).toHaveBeenCalledWith(
+        { _id: PAYMENT_ID, status: NOT_FINAL },
+        expect.objectContaining({
+          status: PaymentTransactionStatus.SUCCESS,
+          transactionId: 'TXN-1',
+          paidAt: expect.any(Date),
+          gatewayResponse: successQuery,
+        }),
+      );
+      expect(paymentModel.updateOne.mock.calls[0][1]).not.toHaveProperty(
+        'requiresManualRefund',
       );
       expect(notificationsService.notifyPaymentStatus).toHaveBeenCalledWith(
         before,
@@ -182,9 +204,7 @@ describe('PaymentsService', () => {
     });
 
     it('flags manual refund when money arrives for a closed order', async () => {
-      const payment: any = makePayment({
-        status: PaymentTransactionStatus.EXPIRED,
-      });
+      const payment = makePayment({ status: PaymentTransactionStatus.EXPIRED });
       paymentModel.findOne.mockResolvedValue(payment);
       orderModel.findOneAndUpdate.mockResolvedValue(null);
 
@@ -193,52 +213,190 @@ describe('PaymentsService', () => {
       expect(result.RspCode).toBe('00');
       // Đơn giao thất bại cũng là đơn đã đóng: tiền về muộn không mở lại đơn
       expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
-          _id: payment.orderId,
-          status: {
-            $nin: [
-              OrderStatus.CANCELLED,
-              OrderStatus.DELIVERY_FAILED,
-              OrderStatus.REFUNDED,
-            ],
-          },
-        },
+        { _id: payment.orderId, status: CLOSED },
         { paymentStatus: PaymentStatus.PAID },
         { returnDocument: 'before' },
       );
-      expect(payment.status).toBe(PaymentTransactionStatus.SUCCESS);
-      expect(payment.requiresManualRefund).toBe(true);
+      expect(paymentModel.updateOne).toHaveBeenCalledWith(
+        { _id: PAYMENT_ID, status: NOT_FINAL },
+        expect.objectContaining({
+          status: PaymentTransactionStatus.SUCCESS,
+          requiresManualRefund: true,
+        }),
+      );
       expect(notificationsService.notifyPaymentStatus).not.toHaveBeenCalled();
       expect(
         notificationsService.notifyAdminsManualRefund,
-      ).toHaveBeenCalledWith(
-        payment.orderCode,
-        payment.amount,
-        expect.any(String),
-      );
+      ).toHaveBeenCalledWith(payment.orderCode, payment.amount, 'TXN-1');
     });
 
-    it('is idempotent for an already successful payment', async () => {
-      const payment = makePayment({
-        status: PaymentTransactionStatus.SUCCESS,
+    it('does not alert admins twice when a concurrent IPN already recorded money for a closed order', async () => {
+      paymentModel.findOne.mockResolvedValue(
+        makePayment({ status: PaymentTransactionStatus.EXPIRED }),
+      );
+      orderModel.findOneAndUpdate.mockResolvedValue(null);
+      // Request kia vừa ghi SUCCESS: điều kiện "chưa kết thúc" không còn khớp
+      paymentModel.updateOne.mockResolvedValue({
+        matchedCount: 0,
+        modifiedCount: 0,
       });
-      paymentModel.findOne.mockResolvedValue(payment);
 
       const result = await service.handleVnpayIpn(successQuery);
 
       expect(result.RspCode).toBe('00');
-      expect(payment.save).not.toHaveBeenCalled();
+      expect(
+        notificationsService.notifyAdminsManualRefund,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('is idempotent for an already successful payment', async () => {
+      paymentModel.findOne.mockResolvedValue(
+        makePayment({ status: PaymentTransactionStatus.SUCCESS }),
+      );
+
+      const result = await service.handleVnpayIpn(successQuery);
+
+      expect(result.RspCode).toBe('00');
+      expect(paymentModel.updateOne).not.toHaveBeenCalled();
       expect(orderModel.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
     it('records a failed payment without paying the order', async () => {
-      const payment = makePayment();
-      paymentModel.findOne.mockResolvedValue(payment);
+      paymentModel.findOne.mockResolvedValue(makePayment());
 
       await service.handleVnpayIpn({ ...successQuery, vnp_ResponseCode: '24' });
 
-      expect(payment.status).toBe(PaymentTransactionStatus.FAILED);
+      expect(paymentModel.updateOne).toHaveBeenCalledWith(
+        { _id: PAYMENT_ID, status: NOT_FINAL },
+        expect.objectContaining({
+          status: PaymentTransactionStatus.FAILED,
+          $unset: { paidAt: 1 },
+        }),
+      );
       expect(orderModel.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a late failed IPN cannot overwrite a payment that just succeeded', async () => {
+      // Đọc lúc payment còn PENDING, nhưng IPN thành công vừa ghi SUCCESS
+      paymentModel.findOne.mockResolvedValue(makePayment());
+
+      await service.handleVnpayIpn({ ...successQuery, vnp_ResponseCode: '24' });
+
+      // Chỉ ghi khi payment chưa SUCCESS/REFUNDED: lệnh ghi này không khớp gì
+      expect(paymentModel.updateOne.mock.calls[0][0]).toEqual({
+        _id: PAYMENT_ID,
+        status: NOT_FINAL,
+      });
+    });
+
+    describe('với transaction (replica set)', () => {
+      const SESSION = { id: 'session' };
+      let connection: any;
+      let txService: PaymentsService;
+      let events: string[];
+
+      beforeEach(async () => {
+        events = [];
+        connection = {
+          db: {
+            admin: () => ({
+              command: vi.fn().mockResolvedValue({ setName: 'rs0' }),
+            }),
+          },
+          transaction: vi.fn(async (fn: (session: unknown) => unknown) => {
+            events.push('begin');
+            const result = await fn(SESSION);
+            events.push('commit');
+            return result;
+          }),
+        };
+        notificationsService.notifyPaymentStatus.mockImplementation(
+          async () => {
+            events.push('notify');
+          },
+        );
+        txService = new PaymentsService(
+          paymentModel,
+          orderModel,
+          vnpayService,
+          notificationsService,
+          connection,
+        );
+        await txService.onModuleInit();
+      });
+
+      it('đọc payment, đánh dấu đơn PAID và ghi payment trong cùng một session', async () => {
+        paymentModel.findOne.mockResolvedValue(makePayment());
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          _id: 'order-1',
+          paymentStatus: PaymentStatus.UNPAID,
+        });
+
+        await txService.handleVnpayIpn(successQuery);
+
+        expect(connection.transaction).toHaveBeenCalledOnce();
+        expect(paymentModel.findOne).toHaveBeenCalledWith(
+          { orderCode: 'ORD-1' },
+          null,
+          { session: SESSION },
+        );
+        expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
+          expect.anything(),
+          { paymentStatus: PaymentStatus.PAID },
+          { returnDocument: 'before', session: SESSION },
+        );
+        expect(paymentModel.updateOne.mock.calls[0][2]).toEqual({
+          session: SESSION,
+        });
+      });
+
+      it('chỉ báo khách sau khi transaction đã commit', async () => {
+        paymentModel.findOne.mockResolvedValue(makePayment());
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          _id: 'order-1',
+          paymentStatus: PaymentStatus.UNPAID,
+        });
+
+        await txService.handleVnpayIpn(successQuery);
+
+        expect(events).toEqual(['begin', 'commit', 'notify']);
+      });
+
+      it('ghi payment lỗi thì transaction huỷ, không báo ai và VNPay nhận lỗi để gọi lại', async () => {
+        paymentModel.findOne.mockResolvedValue(makePayment());
+        orderModel.findOneAndUpdate.mockResolvedValue({
+          _id: 'order-1',
+          paymentStatus: PaymentStatus.UNPAID,
+        });
+        paymentModel.updateOne.mockRejectedValue(new Error('db down'));
+
+        await expect(txService.handleVnpayIpn(successQuery)).rejects.toThrow(
+          'db down',
+        );
+
+        expect(events).not.toContain('commit');
+        expect(notificationsService.notifyPaymentStatus).not.toHaveBeenCalled();
+      });
+
+      it('MongoDB standalone thì không dùng transaction', async () => {
+        connection.db.admin = () => ({
+          command: vi.fn().mockResolvedValue({}),
+        });
+        const standalone = new PaymentsService(
+          paymentModel,
+          orderModel,
+          vnpayService,
+          notificationsService,
+          connection,
+        );
+        await standalone.onModuleInit();
+        paymentModel.findOne.mockResolvedValue(makePayment());
+        orderModel.findOneAndUpdate.mockResolvedValue(null);
+
+        await standalone.handleVnpayIpn(successQuery);
+
+        expect(connection.transaction).not.toHaveBeenCalled();
+      });
     });
   });
 

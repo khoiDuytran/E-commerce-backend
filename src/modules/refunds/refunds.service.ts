@@ -2,11 +2,18 @@ import {
   BadGatewayException,
   BadRequestException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { InjectConnection, InjectModel } from '@nestjs/mongoose';
+import { Model, type ClientSession, type Connection, Types } from 'mongoose';
+import {
+  detectTransactionSupport,
+  runInTransaction,
+  sessionArgs,
+} from '../../helpers/transaction.js';
 import aqp from 'api-query-params';
 import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
@@ -41,9 +48,40 @@ import { NotificationsService } from '../notifications/notifications.service.js'
 const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
 
+// Trạng thái đơn tương ứng với từng bước xử lý yêu cầu hoàn
+const ORDER_STATUS_BY_REFUND: Record<
+  Exclude<RefundStatus, RefundStatus.REQUESTED>,
+  OrderStatus
+> = {
+  [RefundStatus.APPROVED]: OrderStatus.RETURN_APPROVED,
+  [RefundStatus.REJECTED]: OrderStatus.RETURN_REJECTED,
+  [RefundStatus.RECEIVED]: OrderStatus.RETURN_RECEIVED,
+  [RefundStatus.REFUNDED]: OrderStatus.REFUNDED,
+};
+
 @Injectable()
-export class RefundsService {
+export class RefundsService implements OnModuleInit {
   private readonly logger = new Logger(RefundsService.name);
+  private transactionsSupported = false;
+
+  async onModuleInit() {
+    try {
+      this.transactionsSupported = await detectTransactionSupport(
+        this.connection,
+      );
+    } catch (error) {
+      this.logger.error(
+        'Không kiểm tra được MongoDB có hỗ trợ transaction hay không',
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+  }
+
+  private runInTransaction<T>(
+    work: (session?: ClientSession) => Promise<T>,
+  ): Promise<T> {
+    return runInTransaction(this.connection, this.transactionsSupported, work);
+  }
 
   constructor(
     @InjectModel(Refund.name)
@@ -58,6 +96,7 @@ export class RefundsService {
     private readonly productVariantModel: Model<ProductVariantDocument>,
     private readonly vnpayService: VnpayService,
     private readonly notificationsService: NotificationsService,
+    @InjectConnection() private readonly connection?: Connection,
   ) {}
 
   /** findByIdAndUpdate trả bản trước khi cập nhật, nên truyền trạng thái mới vào */
@@ -138,16 +177,62 @@ export class RefundsService {
     const existing = await this.refundModel.findOne({ orderId: order._id });
     if (existing) throw new BadRequestException('Đơn hàng đã có yêu cầu hoàn');
 
-    const refund = await this.refundModel.create({
-      orderId: order._id,
-      orderCode: order.orderCode,
-      userId,
-      reason: dto.reason,
-      description: dto.description,
-      refundAmount: order.total,
-    });
-    await this.orderModel.findByIdAndUpdate(order._id, {
-      status: OrderStatus.RETURN_REQUESTED,
+    // Có transaction thì chuyển trạng thái đơn và tạo yêu cầu hoàn là một khối
+    const refund = await this.runInTransaction(async (session) => {
+      // Chuyển đơn có điều kiện: 2 request cùng lúc thì chỉ 1 request tạo được
+      // yêu cầu, và không tạo yêu cầu cho đơn vừa đổi trạng thái
+      const claimed = await this.orderModel.findOneAndUpdate(
+        {
+          _id: order._id,
+          status: OrderStatus.DELIVERED,
+          paymentStatus: PaymentStatus.PAID,
+        },
+        { status: OrderStatus.RETURN_REQUESTED },
+        { session },
+      );
+      if (!claimed) {
+        throw new BadRequestException(
+          'Đơn hàng vừa được cập nhật, không thể tạo yêu cầu hoàn. Vui lòng tải lại',
+        );
+      }
+      try {
+        const [created] = await this.refundModel.create(
+          [
+            {
+              orderId: order._id,
+              orderCode: order.orderCode,
+              userId,
+              reason: dto.reason,
+              description: dto.description,
+              refundAmount: order.total,
+            },
+          ],
+          ...sessionArgs(session),
+        );
+        return created;
+      } catch (error) {
+        // Không có transaction: tự trả đơn về trạng thái đã giao
+        if (!session) {
+          await this.orderModel
+            .updateOne(
+              { _id: order._id, status: OrderStatus.RETURN_REQUESTED },
+              { status: OrderStatus.DELIVERED },
+            )
+            .catch((revertError: unknown) =>
+              this.logger.error(
+                `Không trả được đơn ${order.orderCode} về trạng thái đã giao`,
+                revertError instanceof Error
+                  ? revertError.stack
+                  : String(revertError),
+              ),
+            );
+        }
+        // Index unique trên orderId: request khác vừa tạo yêu cầu cho đơn này
+        if ((error as { code?: number }).code === 11000) {
+          throw new BadRequestException('Đơn hàng đã có yêu cầu hoàn');
+        }
+        throw error;
+      }
     });
     await this.notifyOrder(order, OrderStatus.RETURN_REQUESTED);
     await this.notificationsService.notifyAdminsRefundRequested(
@@ -240,9 +325,85 @@ export class RefundsService {
       );
     }
 
-    // Chuyển trạng thái nguyên tử: 2 request cùng lúc thì chỉ 1 request thắng,
-    // tránh cộng kho hoặc hoàn tiền 2 lần.
     const previousStatus = refund.status;
+    const orderStatus = ORDER_STATUS_BY_REFUND[dto.status];
+
+    if (isVnpayRefund) {
+      // Không gọi VNPay trong transaction: transaction có thể chạy lại và gọi
+      // hoàn tiền 2 lần. Giành trạng thái refund trước (commit riêng) để làm
+      // khoá: request đồng thời thua ở đây và không gọi VNPay
+      const claimed = await this.claimRefund(id, previousStatus, dto);
+      let gatewayResponse: Record<string, unknown>;
+      try {
+        gatewayResponse = await this.vnpayService.refund({
+          orderCode: payment.orderCode,
+          // Hoàn toàn phần (vnp_TransactionType 02): VNPay đối chiếu với số tiền đã thanh toán
+          amount: payment.amount,
+          transactionNo: payment.transactionId!,
+          transactionDate: payment.vnpCreateDate!,
+          createdBy: 'admin',
+        });
+      } catch (error) {
+        // Trả lại trạng thái để admin có thể thử lại
+        await this.refundModel.updateOne(
+          { _id: id },
+          { status: previousStatus, $unset: { refundedAt: 1 } },
+        );
+        this.logger.error(
+          `Không hoàn được tiền VNPay cho đơn ${payment.orderCode}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+        throw new BadGatewayException(
+          'Không thể hoàn tiền qua VNPay lúc này. Vui lòng thử lại',
+        );
+      }
+
+      let order: OrderDocument | null;
+      try {
+        order = await this.runInTransaction(async (session) => {
+          await this.refundModel.updateOne(
+            { _id: id },
+            { gatewayResponse },
+            ...sessionArgs(session),
+          );
+          return this.applyToOrder(refund.orderId, dto.status, session);
+        });
+      } catch (error) {
+        // Tiền đã hoàn nên không trả trạng thái refund về: thử lại sẽ hoàn 2 lần
+        this.logger.error(
+          `Đã hoàn tiền VNPay cho đơn ${payment.orderCode} nhưng không cập nhật được đơn hàng, cần xử lý thủ công. Phản hồi VNPay: ${JSON.stringify(gatewayResponse)}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+        throw new InternalServerErrorException(
+          'Đã hoàn tiền qua VNPay nhưng chưa cập nhật được đơn hàng. Vui lòng liên hệ kỹ thuật để kiểm tra, không thực hiện hoàn tiền lại',
+        );
+      }
+      claimed.gatewayResponse = gatewayResponse;
+      await this.notifyOrder(order, orderStatus);
+      return claimed;
+    }
+
+    // Có transaction thì đổi trạng thái refund, cập nhật đơn, payment và hoàn
+    // kho là một khối; thông báo gửi sau khi commit
+    const { claimed, order } = await this.runInTransaction(async (session) => {
+      const claimed = await this.claimRefund(id, previousStatus, dto, session);
+      const order = await this.applyToOrder(refund.orderId, dto.status, session);
+      return { claimed, order };
+    });
+    await this.notifyOrder(order, orderStatus);
+    return claimed;
+  }
+
+  /**
+   * Chuyển trạng thái refund nguyên tử: 2 request cùng lúc thì chỉ 1 request
+   * thắng, tránh cộng kho hoặc hoàn tiền 2 lần.
+   */
+  private async claimRefund(
+    id: string,
+    previousStatus: RefundStatus,
+    dto: UpdateRefundDto,
+    session?: ClientSession,
+  ) {
     const claimed = await this.refundModel.findOneAndUpdate(
       { _id: id, status: previousStatus },
       {
@@ -250,73 +411,55 @@ export class RefundsService {
         ...(dto.adminNote !== undefined && { adminNote: dto.adminNote }),
         ...(dto.status === RefundStatus.REFUNDED && { refundedAt: new Date() }),
       },
-      { returnDocument: 'after' },
+      { returnDocument: 'after', session },
     );
     if (!claimed) {
       throw new BadRequestException(
         'Yêu cầu hoàn vừa được cập nhật. Vui lòng tải lại',
       );
     }
-
-    if (dto.status === RefundStatus.REFUNDED) {
-      if (isVnpayRefund) {
-        try {
-          claimed.gatewayResponse = await this.vnpayService.refund({
-            orderCode: payment.orderCode,
-            // Hoàn toàn phần (vnp_TransactionType 02): VNPay đối chiếu với số tiền đã thanh toán
-            amount: payment.amount,
-            transactionNo: payment.transactionId!,
-            transactionDate: payment.vnpCreateDate!,
-            createdBy: 'admin',
-          });
-          await claimed.save();
-        } catch (error) {
-          // Trả lại trạng thái để admin có thể thử lại
-          await this.refundModel.updateOne(
-            { _id: id },
-            { status: previousStatus, $unset: { refundedAt: 1 } },
-          );
-          this.logger.error(
-            `Không hoàn được tiền VNPay cho đơn ${payment.orderCode}`,
-            error instanceof Error ? error.stack : String(error),
-          );
-          throw new BadGatewayException(
-            'Không thể hoàn tiền qua VNPay lúc này. Vui lòng thử lại',
-          );
-        }
-      }
-      const order = await this.orderModel.findByIdAndUpdate(refund.orderId, {
-        status: OrderStatus.REFUNDED,
-        paymentStatus: PaymentStatus.REFUNDED,
-      });
-      await this.paymentModel.findOneAndUpdate(
-        paymentOrderFilter(refund.orderId),
-        { status: PaymentTransactionStatus.REFUNDED },
-      );
-      await this.notifyOrder(order, OrderStatus.REFUNDED);
-    } else if (dto.status === RefundStatus.APPROVED) {
-      const order = await this.orderModel.findByIdAndUpdate(refund.orderId, {
-        status: OrderStatus.RETURN_APPROVED,
-      });
-      await this.notifyOrder(order, OrderStatus.RETURN_APPROVED);
-    } else if (dto.status === RefundStatus.RECEIVED) {
-      const order = await this.orderModel.findByIdAndUpdate(refund.orderId, {
-        status: OrderStatus.RETURN_RECEIVED,
-      });
-      if (order) await this.restock(order);
-      await this.notifyOrder(order, OrderStatus.RETURN_RECEIVED);
-    } else if (dto.status === RefundStatus.REJECTED) {
-      const order = await this.orderModel.findByIdAndUpdate(refund.orderId, {
-        status: OrderStatus.RETURN_REJECTED,
-      });
-      await this.notifyOrder(order, OrderStatus.RETURN_REJECTED);
-    }
-
     return claimed;
   }
 
-  /** Hàng đã về kho. Không throw để không chặn luồng hoàn; lỗi được log để xử lý thủ công. */
-  private async restock(order: OrderDocument) {
+  /**
+   * Cập nhật đơn (và payment khi hoàn tiền, kho khi nhận hàng trả) theo trạng
+   * thái refund mới. Trả bản đơn trước khi cập nhật.
+   */
+  private async applyToOrder(
+    orderId: Types.ObjectId,
+    status: RefundStatus,
+    session?: ClientSession,
+  ) {
+    const orderStatus = ORDER_STATUS_BY_REFUND[status];
+    const order = await this.orderModel.findByIdAndUpdate(
+      orderId,
+      status === RefundStatus.REFUNDED
+        ? { status: orderStatus, paymentStatus: PaymentStatus.REFUNDED }
+        : { status: orderStatus },
+      ...sessionArgs(session),
+    );
+    if (status === RefundStatus.REFUNDED) {
+      await this.paymentModel.findOneAndUpdate(
+        paymentOrderFilter(orderId),
+        { status: PaymentTransactionStatus.REFUNDED },
+        ...sessionArgs(session),
+      );
+    }
+    // Refund chỉ cộng kho khi hàng trả đã về, không hoàn coupon
+    if (status === RefundStatus.RECEIVED && order) {
+      await this.restock(order, session);
+    }
+    return order;
+  }
+
+  /**
+   * Hàng đã về kho.
+   * - Không có session: không throw để không chặn luồng hoàn; lỗi được log để
+   *   xử lý thủ công.
+   * - Có session: để lỗi nổi lên cho transaction huỷ toàn bộ, không commit khi
+   *   mới cộng kho được một phần.
+   */
+  private async restock(order: OrderDocument, session?: ClientSession) {
     for (const { product, variant, quantity } of order.items) {
       try {
         await restockItem(
@@ -325,8 +468,10 @@ export class RefundsService {
           product,
           variant,
           quantity,
+          session,
         );
       } catch (error) {
+        if (session) throw error;
         this.logger.error(
           `Không hoàn được kho cho sản phẩm ${product.toString()} (+${quantity})`,
           error instanceof Error ? error.stack : String(error),
