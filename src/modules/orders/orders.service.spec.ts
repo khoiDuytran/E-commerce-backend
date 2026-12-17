@@ -174,6 +174,45 @@ describe('OrdersService', () => {
       );
       expect(orderModel.find).toHaveBeenCalledWith({ user: USER_ID });
     });
+
+    it('search tìm mã đơn theo nguyên văn, ký tự đặc biệt được escape', async () => {
+      mockList();
+      await service.findAll(USER_ID, { search: ' ORD-(a+)+$ ' }, 1, 10);
+      expect(orderModel.find).toHaveBeenCalledWith({
+        orderCode: { $regex: 'ORD-\\(a\\+\\)\\+\\$', $options: 'i' },
+        user: USER_ID,
+      });
+    });
+
+    it('báo 400 khi client gửi regex qua query', async () => {
+      mockList();
+      await expect(
+        service.findAll(USER_ID, { orderCode: '/(a+)+$/' }, 1, 10),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.findAllForAdmin(
+          UserRole.ADMIN,
+          { filter: '{"orderCode":{"$regex":"(a+)+$"}}' },
+          1,
+          10,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.findAll(USER_ID, { search: ['a', 'b'] }, 1, 10),
+      ).rejects.toThrow(BadRequestException);
+      expect(orderModel.find).not.toHaveBeenCalled();
+    });
+
+    it('vẫn lọc đúng mã đơn chính xác không dùng regex', async () => {
+      mockList();
+      await service.findAllForAdmin(
+        UserRole.ADMIN,
+        { orderCode: 'ORD-ABC' },
+        1,
+        10,
+      );
+      expect(orderModel.find).toHaveBeenCalledWith({ orderCode: 'ORD-ABC' });
+    });
   });
 
   describe('create', () => {

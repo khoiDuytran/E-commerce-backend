@@ -17,7 +17,10 @@ import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import {
+  assertNoRegexFilter,
+  escapeRegex,
   readQueryDate,
+  readQueryString,
   removeQueryField,
   stripUnsafeOperators,
   validateObjectIdHelper,
@@ -289,7 +292,10 @@ export class OrdersService implements OnModuleInit {
     if (createdFrom && createdTo && createdFrom >= createdTo) {
       throw new BadRequestException('Khoảng ngày lọc không hợp lệ');
     }
+    // Tìm theo mã đơn: escape ở server, không nhận regex do client tự viết
+    const search = readQueryString(query, 'search');
     const rest = { ...query };
+    delete rest.search;
     delete rest.createdFrom;
     delete rest.createdTo;
 
@@ -297,9 +303,13 @@ export class OrdersService implements OnModuleInit {
     delete filter.current;
     delete filter.pageSize;
     stripUnsafeOperators(filter);
+    assertNoRegexFilter(filter);
     // Khách không được dò giá nhập bằng cách lọc/sắp xếp đơn của mình theo nó
     removeQueryField(filter, sort, 'items.costPrice');
 
+    if (search) {
+      filter.orderCode = { $regex: escapeRegex(search), $options: 'i' };
+    }
     if (createdFrom || createdTo) {
       filter.createdAt = {
         ...(createdFrom && { $gte: createdFrom }),

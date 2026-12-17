@@ -71,6 +71,30 @@ export function stripUnsafeOperators(filter: unknown): void {
   }
 }
 
+/**
+ * Báo 400 khi filter do aqp parse từ URL chứa regex (`field=/.../` hoặc `$regex`
+ * trong tham số `filter` dạng JSON). Regex từ client có thể gây ReDoS; tìm kiếm
+ * phải đi qua tham số riêng như `search` và được escape ở server.
+ */
+export function assertNoRegexFilter(filter: unknown): void {
+  const reject = () =>
+    new BadRequestException(
+      'Không hỗ trợ lọc bằng biểu thức chính quy, hãy dùng tham số search',
+    );
+  if (filter instanceof RegExp) throw reject();
+  if (Array.isArray(filter)) {
+    filter.forEach(assertNoRegexFilter);
+    return;
+  }
+  if (Object.prototype.toString.call(filter) !== '[object Object]') return;
+
+  const record = filter as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key === '$regex') throw reject();
+    assertNoRegexFilter(record[key]);
+  }
+}
+
 /** Escape ký tự đặc biệt để chuỗi người dùng gõ được so khớp nguyên văn trong regex */
 export function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
