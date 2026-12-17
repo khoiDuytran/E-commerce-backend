@@ -109,6 +109,73 @@ describe('OrdersService', () => {
       ...extra,
     }) as any;
 
+  describe('danh sách đơn', () => {
+    const mockList = () => {
+      const chain = {
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        populate: vi.fn().mockResolvedValue([]),
+      };
+      orderModel.countDocuments = vi.fn().mockResolvedValue(0);
+      orderModel.find = vi.fn().mockReturnValue(chain);
+      return chain;
+    };
+
+    it('lọc khoảng ngày tạo, cận trên không tính', async () => {
+      mockList();
+      await service.findAllForAdmin(
+        UserRole.ADMIN,
+        {
+          createdFrom: '2026-12-01T00:00:00+07:00',
+          createdTo: '2026-12-08T00:00:00+07:00',
+          status: 'PENDING',
+        },
+        1,
+        10,
+      );
+      expect(orderModel.find).toHaveBeenCalledWith({
+        status: 'PENDING',
+        createdAt: {
+          $gte: new Date('2026-11-30T17:00:00Z'),
+          $lt: new Date('2026-12-07T17:00:00Z'),
+        },
+      });
+    });
+
+    it('báo 400 khi ngày sai định dạng hoặc khoảng ngược', async () => {
+      mockList();
+      await expect(
+        service.findAllForAdmin(UserRole.ADMIN, { createdFrom: '1' }, 1, 10),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.findAllForAdmin(
+          UserRole.ADMIN,
+          { createdFrom: '2026-12-08', createdTo: '2026-12-01' },
+          1,
+          10,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(orderModel.find).not.toHaveBeenCalled();
+    });
+
+    it('bỏ toán tử nguy hiểm và giá vốn, giữ filter theo user', async () => {
+      mockList();
+      await service.findAll(
+        USER_ID,
+        {
+          $where: 'sleep(1000)',
+          'items.costPrice': '>0',
+          user: 'người-khác',
+          sort: '-items.costPrice',
+        },
+        1,
+        10,
+      );
+      expect(orderModel.find).toHaveBeenCalledWith({ user: USER_ID });
+    });
+  });
+
   describe('create', () => {
     it('rounds percent discounts to whole VND', async () => {
       couponModel.findOne.mockResolvedValue({

@@ -15,8 +15,13 @@ import { InjectModel } from '@nestjs/mongoose';
 import { User, UserDocument } from './schemas/user.schema.js';
 import { Model } from 'mongoose';
 import {
+  escapeRegex,
   hashPasswordHelper,
   isDuplicateKeyErrorHelper,
+  MAX_PAGE_SIZE,
+  readQueryString,
+  removeQueryField,
+  stripUnsafeOperators,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { v4 as uuidv4 } from 'uuid';
@@ -27,6 +32,16 @@ import { CodeAuthDto } from '../../auth/dto/code-auth.dto.js';
 import { ChangePasswordAuthDto } from '../../auth/dto/change-password.dto.js';
 import { UserRole } from '../../common/enums/user-role.enum.js';
 import { RefreshTokensService } from '../refresh-tokens/refresh-tokens.service.js';
+
+// Field không trả về và không cho lọc trong danh sách người dùng
+const HIDDEN_USER_FIELDS = ['password', 'codeId', 'codeExpired'];
+
+// Trạng thái lọc trên trang admin, khớp cách hiển thị tag trạng thái ở frontend
+const USER_STATUS_FILTERS: Record<string, Record<string, unknown>> = {
+  active: { isActive: true, isDisabled: { $ne: true } },
+  inactive: { isActive: { $ne: true }, isDisabled: { $ne: true } },
+  disabled: { isDisabled: true },
+};
 
 @Injectable()
 export class UsersService {
@@ -245,13 +260,45 @@ export class UsersService {
     return { isBeforeCheck: true, userId: user._id.toString() };
   }
 
-  async findAll(query: string, current: number, pageSize: number) {
-    const { filter, sort } = aqp(query);
-    if (filter.current) delete filter.current;
-    if (filter.pageSize) delete filter.pageSize;
+  async findAll(
+    query: Record<string, unknown>,
+    current: number,
+    pageSize: number,
+  ) {
+    // search và status là tham số riêng, không đi qua aqp
+    const rest = { ...query };
+    delete rest.search;
+    delete rest.status;
+    const search = readQueryString(query, 'search');
+    const status = readQueryString(query, 'status');
+    if (status !== undefined && !Object.hasOwn(USER_STATUS_FILTERS, status)) {
+      throw new BadRequestException('Trạng thái lọc không hợp lệ');
+    }
 
-    if (!current) current = 1;
-    if (!pageSize) pageSize = 10;
+    const { filter, sort } = aqp(rest as Record<string, string>);
+    delete filter.current;
+    delete filter.pageSize;
+    stripUnsafeOperators(filter);
+    // Không cho lọc/sắp xếp theo field bí mật để dò giá trị (như hash mật khẩu)
+    for (const field of HIDDEN_USER_FIELDS) {
+      removeQueryField(filter, sort, field);
+    }
+
+    // Gán sau aqp để ghi đè giá trị client gửi cùng tên
+    if (status) Object.assign(filter, USER_STATUS_FILTERS[status]);
+    if (search) {
+      const pattern = new RegExp(escapeRegex(search), 'i');
+      filter.$or = [{ name: pattern }, { email: pattern }];
+    }
+
+    current = Number.isInteger(current) && current > 0 ? current : 1;
+    pageSize =
+      Number.isInteger(pageSize) && pageSize > 0
+        ? Math.min(pageSize, MAX_PAGE_SIZE)
+        : 10;
+    // Sort mặc định để phân trang ổn định
+    const sortOption =
+      sort && Object.keys(sort).length > 0 ? sort : { createdAt: -1 };
 
     const totalItems = await this.userModel.countDocuments(filter);
     const totalPages = Math.ceil(totalItems / pageSize);
@@ -262,8 +309,8 @@ export class UsersService {
       .find(filter)
       .limit(pageSize)
       .skip(skip)
-      .select('-password')
-      .sort(sort as any);
+      .select(HIDDEN_USER_FIELDS.map((field) => `-${field}`).join(' '))
+      .sort(sortOption as any);
 
     return {
       meta: {

@@ -71,6 +71,43 @@ export function stripUnsafeOperators(filter: unknown): void {
   }
 }
 
+/** Escape ký tự đặc biệt để chuỗi người dùng gõ được so khớp nguyên văn trong regex */
+export function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Đọc tham số dạng chuỗi từ query. Trả undefined khi không gửi hoặc rỗng,
+ * báo 400 khi gửi nhiều lần (Express parse thành mảng) hoặc dạng object.
+ */
+export function readQueryString(
+  query: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const value = query[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new BadRequestException(`Tham số ${key} không hợp lệ`);
+  }
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+/** Đọc tham số thời điểm ISO 8601 từ query, báo 400 khi sai định dạng */
+export function readQueryDate(
+  query: Record<string, unknown>,
+  key: string,
+): Date | undefined {
+  const value = readQueryString(query, key);
+  if (value === undefined) return undefined;
+  const date = new Date(value);
+  // Chỉ nhận dạng ISO để tránh Date parse các chuỗi tuỳ ý như "1"
+  if (!/^\d{4}-\d{2}-\d{2}/.test(value) || Number.isNaN(date.getTime())) {
+    throw new BadRequestException(`Tham số ${key} không đúng định dạng ngày`);
+  }
+  return date;
+}
+
 /**
  * Kiểm tra id trong filter từ query string trước khi Mongoose ép kiểu,
  * để id sai định dạng trả 400 thay vì lỗi CastError 500.

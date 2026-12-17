@@ -61,7 +61,7 @@ export class UsersController {
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
   async findAll(
-    @Query() query: string,
+    @Query() query: Record<string, unknown>,
     @Query('current') current: string,
     @Query('pageSize') pageSize: string,
   ) {

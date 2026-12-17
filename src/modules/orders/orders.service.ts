@@ -16,7 +16,12 @@ import { OrderStatus } from '../../common/enums/order-status.enum.js';
 import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
-import { validateObjectIdHelper } from '../../helpers/utils.js';
+import {
+  readQueryDate,
+  removeQueryField,
+  stripUnsafeOperators,
+  validateObjectIdHelper,
+} from '../../helpers/utils.js';
 import { restockItem } from '../../helpers/product-stock.js';
 import {
   detectTransactionSupport,
@@ -278,9 +283,29 @@ export class OrdersService implements OnModuleInit {
     current: number,
     pageSize: number,
   ) {
-    const { filter, sort } = aqp(query);
+    // Khoảng ngày tạo là tham số riêng (thời điểm ISO, cận trên không tính)
+    const createdFrom = readQueryDate(query, 'createdFrom');
+    const createdTo = readQueryDate(query, 'createdTo');
+    if (createdFrom && createdTo && createdFrom >= createdTo) {
+      throw new BadRequestException('Khoảng ngày lọc không hợp lệ');
+    }
+    const rest = { ...query };
+    delete rest.createdFrom;
+    delete rest.createdTo;
+
+    const { filter, sort } = aqp(rest);
     delete filter.current;
     delete filter.pageSize;
+    stripUnsafeOperators(filter);
+    // Khách không được dò giá nhập bằng cách lọc/sắp xếp đơn của mình theo nó
+    removeQueryField(filter, sort, 'items.costPrice');
+
+    if (createdFrom || createdTo) {
+      filter.createdAt = {
+        ...(createdFrom && { $gte: createdFrom }),
+        ...(createdTo && { $lt: createdTo }),
+      };
+    }
 
     // Gán SAU khi parse query để client không ghi đè được filter bắt buộc
     Object.assign(filter, baseFilter);

@@ -24,6 +24,64 @@ const setup = (user: unknown) => {
   return { service, userModel, mailer };
 };
 
+describe('UsersService.findAll', () => {
+  const setupList = () => {
+    const chain = {
+      limit: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      sort: vi.fn().mockResolvedValue([]),
+    };
+    const userModel = {
+      countDocuments: vi.fn().mockResolvedValue(0),
+      find: vi.fn().mockReturnValue(chain),
+    };
+    const service = new UsersService(userModel as any, {} as any, {} as any);
+    return { service, userModel, chain };
+  };
+
+  it('tìm theo tên hoặc email, escape ký tự đặc biệt', async () => {
+    const { service, userModel } = setupList();
+    await service.findAll({ search: ' a.b( ' }, 1, 10);
+    const filter = userModel.find.mock.calls[0][0];
+    expect(filter.$or).toEqual([{ name: /a\.b\(/i }, { email: /a\.b\(/i }]);
+    expect(filter.search).toBeUndefined();
+  });
+
+  it('lọc theo trạng thái và vai trò', async () => {
+    const { service, userModel } = setupList();
+    await service.findAll({ status: 'inactive', role: 'ADMIN' }, 1, 10);
+    expect(userModel.find.mock.calls[0][0]).toEqual({
+      role: 'ADMIN',
+      isActive: { $ne: true },
+      isDisabled: { $ne: true },
+    });
+  });
+
+  it('báo 400 khi trạng thái hoặc search sai kiểu', async () => {
+    const { service } = setupList();
+    await expect(service.findAll({ status: 'xyz' }, 1, 10)).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(
+      service.findAll({ search: ['a', 'b'] }, 1, 10),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('bỏ toán tử nguy hiểm và field bí mật, giới hạn pageSize', async () => {
+    const { service, userModel, chain } = setupList();
+    await service.findAll(
+      { $where: 'sleep(1000)', password: '/^\\$2b/', codeId: 'abc' },
+      1,
+      100000,
+    );
+    expect(userModel.find.mock.calls[0][0]).toEqual({});
+    expect(chain.limit).toHaveBeenCalledWith(100);
+    expect(chain.select).toHaveBeenCalledWith('-password -codeId -codeExpired');
+    expect(chain.sort).toHaveBeenCalledWith({ createdAt: -1 });
+  });
+});
+
 describe('UsersService quên mật khẩu', () => {
   it('báo lỗi khi email chưa đăng ký và không gửi mail', async () => {
     const { service, mailer } = setup(null);

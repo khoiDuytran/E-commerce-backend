@@ -3,12 +3,51 @@ import { describe, expect, it } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
 import {
   assertOriginalPrice,
+  escapeRegex,
   nullFieldsToUnset,
+  readQueryDate,
+  readQueryString,
   removeQueryField,
   resolvePriceUpdate,
   stripUnsafeOperators,
   validateIdFilter,
 } from './utils.js';
+
+describe('escapeRegex', () => {
+  it('khớp nguyên văn chuỗi có ký tự đặc biệt', () => {
+    const input = 'ORD-(1).*+?^$[]{}|\\';
+    const pattern = new RegExp(escapeRegex(input));
+    expect(pattern.test(`x${input}y`)).toBe(true);
+    expect(new RegExp(escapeRegex('a.b')).test('axb')).toBe(false);
+  });
+});
+
+describe('readQueryString / readQueryDate', () => {
+  it('bỏ khoảng trắng, coi chuỗi rỗng như không gửi', () => {
+    expect(readQueryString({ q: '  ab ' }, 'q')).toBe('ab');
+    expect(readQueryString({ q: '   ' }, 'q')).toBeUndefined();
+    expect(readQueryString({}, 'q')).toBeUndefined();
+  });
+
+  it('báo 400 khi tham số là mảng hoặc object', () => {
+    expect(() => readQueryString({ q: ['a', 'b'] }, 'q')).toThrow(
+      BadRequestException,
+    );
+    expect(() => readQueryString({ q: { $ne: null } }, 'q')).toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('chỉ nhận ngày ISO hợp lệ', () => {
+    expect(readQueryDate({ d: '2026-12-01T00:00:00+07:00' }, 'd')).toEqual(
+      new Date('2026-11-30T17:00:00Z'),
+    );
+    expect(() => readQueryDate({ d: '1' }, 'd')).toThrow(BadRequestException);
+    expect(() => readQueryDate({ d: '2026-13-45' }, 'd')).toThrow(
+      BadRequestException,
+    );
+  });
+});
 
 describe('validateIdFilter', () => {
   const id = '6aa61a0317c72c723e5987ce';
