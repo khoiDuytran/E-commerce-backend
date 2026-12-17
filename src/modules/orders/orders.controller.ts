@@ -16,6 +16,10 @@ import { UserRole } from '../../common/enums/user-role.enum.js';
 import { OrdersService } from './orders.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderDto } from './dto/update-order.dto.js';
+import { CacheService } from '../../core/cache/cache.service.js';
+
+// Thống kê quét toàn bộ đơn hàng: cache ngắn, chấp nhận số liệu trễ tối đa 30 giây
+const STATS_CACHE_TTL_SECONDS = 30;
 
 interface AuthenticatedRequest {
   user: { _id: string; role: UserRole };
@@ -23,7 +27,10 @@ interface AuthenticatedRequest {
 
 @Controller('orders')
 export class OrdersController {
-  constructor(private readonly ordersService: OrdersService) {}
+  constructor(
+    private readonly ordersService: OrdersService,
+    private readonly cacheService: CacheService,
+  ) {}
 
   @Post()
   create(
@@ -79,7 +86,11 @@ export class OrdersController {
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
   getStats() {
-    return this.ordersService.getStats();
+    return this.cacheService.getOrSet(
+      'orders:stats',
+      STATS_CACHE_TTL_SECONDS,
+      () => this.ordersService.getStats(),
+    );
   }
 
   @Get(':id')

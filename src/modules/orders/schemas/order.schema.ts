@@ -120,6 +120,12 @@ export class Order {
 export const OrderSchema = SchemaFactory.createForClass(Order);
 
 OrderSchema.index({ user: 1, createdAt: -1 });
+// Cho dashboard và trang admin: lọc theo trạng thái rồi lấy đơn mới nhất,
+// lọc đơn tính doanh thu ($or status/paymentStatus) và lọc theo khoảng thời gian.
+// Không có các index này thì mọi truy vấn thống kê quét toàn bộ collection
+OrderSchema.index({ status: 1, createdAt: -1 });
+OrderSchema.index({ paymentStatus: 1, createdAt: -1 });
+OrderSchema.index({ createdAt: -1 });
 OrderSchema.index(
   { orderCode: 1 },
   { unique: true, partialFilterExpression: { orderCode: { $exists: true } } },

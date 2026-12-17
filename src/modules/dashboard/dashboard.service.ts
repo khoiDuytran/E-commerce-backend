@@ -10,6 +10,22 @@ import { User } from '../users/schemas/user.schema.js';
 import { Refund, RefundDocument } from '../refunds/schemas/refund.schema.js';
 import { RefundStatus } from '../../common/enums/refund-status.enum.js';
 
+/** Khoảng thời gian theo createdAt; to bỏ trống là không giới hạn, có thì tính cả mốc cuối */
+type DateRange = { from: Date; to?: Date };
+
+/** Biểu thức aggregate: đơn tạo trong khoảng range */
+const createdIn = ({ from, to }: DateRange) => ({
+  $and: [
+    { $gte: ['$createdAt', from] },
+    ...(to ? [{ $lte: ['$createdAt', to] }] : []),
+  ],
+});
+
+/** Accumulator $sum có điều kiện: cộng value với các đơn thoả cond */
+const sumIf = (cond: unknown, value: unknown) => ({
+  $sum: { $cond: [cond, value, 0] },
+});
+
 @Injectable()
 export class DashboardService {
   constructor(
@@ -30,25 +46,21 @@ export class DashboardService {
    */
   private async getProfitStats(
     validOrderMatch: Record<string, unknown>,
-    ranges: { thisMonth: object; lastMonth: object },
+    ranges: { thisMonth: DateRange; lastMonth: DateRange },
   ) {
-    const summarize = (match: object) => [
-      { $match: { ...match, hasAllCosts: true } },
-      {
-        $group: {
-          _id: null,
-          netSales: { $sum: '$netSales' },
-          cost: { $sum: '$cost' },
-          orders: { $sum: 1 },
-        },
-      },
-    ];
-    const [result] = await this.orderModel.aggregate<{
-      total: { netSales: number; cost: number; orders: number }[];
-      thisMonth: { netSales: number; cost: number; orders: number }[];
-      lastMonth: { netSales: number; cost: number; orders: number }[];
-      missingCost: { count: number }[];
-    }>([
+    // Chỉ đơn có đủ giá vốn mới tính lợi nhuận; range bỏ trống là mọi thời điểm
+    const hasCostIn = (range?: DateRange) =>
+      range ? { $and: ['$hasAllCosts', createdIn(range)] } : '$hasAllCosts';
+    const summarize = (range?: DateRange) => ({
+      netSales: sumIf(hasCostIn(range), '$netSales'),
+      cost: sumIf(hasCostIn(range), '$cost'),
+      orders: sumIf(hasCostIn(range), 1),
+    });
+    const prefixed = (prefix: string, fields: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.entries(fields).map(([key, value]) => [`${prefix}_${key}`, value]),
+      );
+    const [row] = await this.orderModel.aggregate<Record<string, number>>([
       { $match: validOrderMatch },
       {
         $addFields: {
@@ -80,37 +92,36 @@ export class DashboardService {
           },
         },
       },
+      // Một lượt $group với tổng có điều kiện thay cho $facet: $facet giữ toàn
+      // bộ đơn trong bộ nhớ rồi duyệt lại cho từng nhánh
       {
-        $facet: {
-          total: summarize({}),
-          thisMonth: summarize({ createdAt: ranges.thisMonth }),
-          lastMonth: summarize({ createdAt: ranges.lastMonth }),
-          missingCost: [
-            { $match: { hasAllCosts: false } },
-            { $count: 'count' },
-          ],
+        $group: {
+          _id: null,
+          ...prefixed('total', summarize()),
+          ...prefixed('thisMonth', summarize(ranges.thisMonth)),
+          ...prefixed('lastMonth', summarize(ranges.lastMonth)),
+          missingCost: sumIf({ $not: ['$hasAllCosts'] }, 1),
         },
       },
     ]);
 
-    const toProfit = (rows?: { netSales: number; cost: number; orders: number }[]) => {
-      const row = rows?.[0];
-      const netSales = row?.netSales ?? 0;
-      const profit = netSales - (row?.cost ?? 0);
+    const toProfit = (prefix: string) => {
+      const netSales = row?.[`${prefix}_netSales`] ?? 0;
+      const profit = netSales - (row?.[`${prefix}_cost`] ?? 0);
       return {
         profit,
         netSales,
-        orders: row?.orders ?? 0,
+        orders: row?.[`${prefix}_orders`] ?? 0,
         // Biên lợi nhuận gộp theo %, làm tròn 1 chữ số; null khi chưa có doanh số
         margin: netSales > 0 ? Math.round((profit / netSales) * 1000) / 10 : null,
       };
     };
 
     return {
-      total: toProfit(result?.total),
-      thisMonth: toProfit(result?.thisMonth),
-      lastMonth: toProfit(result?.lastMonth),
-      ordersMissingCost: result?.missingCost[0]?.count ?? 0,
+      total: toProfit('total'),
+      thisMonth: toProfit('thisMonth'),
+      lastMonth: toProfit('lastMonth'),
+      ordersMissingCost: row?.missingCost ?? 0,
     };
   }
 
@@ -147,41 +158,25 @@ export class DashboardService {
       lowStockList,
       pendingRefundsCount,
     ] = await Promise.all([
-      // 1. Doanh thu tổng, hôm nay, tháng này, tháng trước
-      this.orderModel.aggregate([
+      // 1. Doanh thu tổng, hôm nay, tháng này, tháng trước: một lượt lọc đơn
+      // tính doanh thu (dùng được index) rồi cộng có điều kiện theo thời gian
+      this.orderModel.aggregate<{
+        total: number;
+        today: number;
+        thisMonth: number;
+        lastMonth: number;
+      }>([
+        { $match: validOrderMatch },
         {
-          $facet: {
-            total: [
-              { $match: validOrderMatch },
-              { $group: { _id: null, sum: { $sum: '$total' } } },
-            ],
-            today: [
-              {
-                $match: {
-                  ...validOrderMatch,
-                  createdAt: { $gte: startOfToday },
-                },
-              },
-              { $group: { _id: null, sum: { $sum: '$total' } } },
-            ],
-            thisMonth: [
-              {
-                $match: {
-                  ...validOrderMatch,
-                  createdAt: { $gte: startOfThisMonth },
-                },
-              },
-              { $group: { _id: null, sum: { $sum: '$total' } } },
-            ],
-            lastMonth: [
-              {
-                $match: {
-                  ...validOrderMatch,
-                  createdAt: { $gte: startOfLastMonth, $lte: endOfLastMonth },
-                },
-              },
-              { $group: { _id: null, sum: { $sum: '$total' } } },
-            ],
+          $group: {
+            _id: null,
+            total: { $sum: '$total' },
+            today: sumIf(createdIn({ from: startOfToday }), '$total'),
+            thisMonth: sumIf(createdIn({ from: startOfThisMonth }), '$total'),
+            lastMonth: sumIf(
+              createdIn({ from: startOfLastMonth, to: endOfLastMonth }),
+              '$total',
+            ),
           },
         },
       ]),
@@ -258,15 +253,15 @@ export class DashboardService {
 
     // 10. Lợi nhuận gộp (chạy riêng để giữ nguyên kiểu của Promise.all ở trên)
     const profit = await this.getProfitStats(validOrderMatch, {
-      thisMonth: { $gte: startOfThisMonth },
-      lastMonth: { $gte: startOfLastMonth, $lte: endOfLastMonth },
+      thisMonth: { from: startOfThisMonth },
+      lastMonth: { from: startOfLastMonth, to: endOfLastMonth },
     });
 
-    // Parse revenue
-    const totalRev = revenueStats[0]?.total[0]?.sum || 0;
-    const todayRev = revenueStats[0]?.today[0]?.sum || 0;
-    const thisMonthRev = revenueStats[0]?.thisMonth[0]?.sum || 0;
-    const lastMonthRev = revenueStats[0]?.lastMonth[0]?.sum || 0;
+    // Parse revenue: không có đơn nào tính doanh thu thì aggregate trả mảng rỗng
+    const totalRev = revenueStats[0]?.total || 0;
+    const todayRev = revenueStats[0]?.today || 0;
+    const thisMonthRev = revenueStats[0]?.thisMonth || 0;
+    const lastMonthRev = revenueStats[0]?.lastMonth || 0;
 
     // Parse order status counts
     const statusMap: Record<string, number> = {};
