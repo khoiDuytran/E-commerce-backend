@@ -71,7 +71,7 @@ describe('UsersService.findAll', () => {
   it('bỏ toán tử nguy hiểm và field bí mật, giới hạn pageSize', async () => {
     const { service, userModel, chain } = setupList();
     await service.findAll(
-      { $where: 'sleep(1000)', password: '/^\\$2b/', codeId: 'abc' },
+      { $where: 'sleep(1000)', password: '>$2b', codeId: 'abc' },
       1,
       100000,
     );
@@ -79,6 +79,17 @@ describe('UsersService.findAll', () => {
     expect(chain.limit).toHaveBeenCalledWith(100);
     expect(chain.select).toHaveBeenCalledWith('-password -codeId -codeExpired');
     expect(chain.sort).toHaveBeenCalledWith({ createdAt: -1 });
+  });
+
+  it('báo 400 khi client gửi regex, kể cả trên field bí mật', async () => {
+    const { service, userModel } = setupList();
+    await expect(
+      service.findAll({ password: '/^\\$2b/' }, 1, 10),
+    ).rejects.toThrow(BadRequestException);
+    await expect(service.findAll({ name: '/(a+)+$/' }, 1, 10)).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(userModel.find).not.toHaveBeenCalled();
   });
 });
 

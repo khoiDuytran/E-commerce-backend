@@ -21,7 +21,7 @@ import {
   MAX_PAGE_SIZE,
   readQueryString,
   removeQueryField,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { v4 as uuidv4 } from 'uuid';
@@ -278,7 +278,7 @@ export class UsersService {
     const { filter, sort } = aqp(rest as Record<string, string>);
     delete filter.current;
     delete filter.pageSize;
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
     // Không cho lọc/sắp xếp theo field bí mật để dò giá trị (như hash mật khẩu)
     for (const field of HIDDEN_USER_FIELDS) {
       removeQueryField(filter, sort, field);

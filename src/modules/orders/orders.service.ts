@@ -17,12 +17,11 @@ import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import {
-  assertNoRegexFilter,
   escapeRegex,
   readQueryDate,
   readQueryString,
   removeQueryField,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { restockItem } from '../../helpers/product-stock.js';
@@ -302,8 +301,7 @@ export class OrdersService implements OnModuleInit {
     const { filter, sort } = aqp(rest);
     delete filter.current;
     delete filter.pageSize;
-    stripUnsafeOperators(filter);
-    assertNoRegexFilter(filter);
+    sanitizeQueryFilter(filter);
     // Khách không được dò giá nhập bằng cách lọc/sắp xếp đơn của mình theo nó
     removeQueryField(filter, sort, 'items.costPrice');
 

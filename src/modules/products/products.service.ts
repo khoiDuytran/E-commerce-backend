@@ -38,7 +38,7 @@ import {
   removeQueryField,
   resolvePriceUpdate,
   validateIdFilter,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 
@@ -129,7 +129,7 @@ export class ProductService {
     delete rest.stockStatus;
 
     const { filter, sort } = aqp(rest as Record<string, string>);
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
     if (!includeCost) removeQueryField(filter, sort, 'costPrice');
     validateIdFilter(filter, 'category');
     delete filter.current;

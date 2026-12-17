@@ -18,7 +18,7 @@ import {
 import {
   isDuplicateKeyErrorHelper,
   MAX_PAGE_SIZE,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 
@@ -58,7 +58,7 @@ export class CategoryService {
 
   async findAll(query: string, current: number, pageSize: number) {
     const { filter, sort } = aqp(query);
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
     delete filter.current;
     delete filter.pageSize;
 

@@ -9,6 +9,7 @@ import {
   readQueryString,
   removeQueryField,
   resolvePriceUpdate,
+  sanitizeQueryFilter,
   stripUnsafeOperators,
   validateIdFilter,
 } from './utils.js';
@@ -102,6 +103,28 @@ describe('stripUnsafeOperators', () => {
     stripUnsafeOperators(filter);
     expect(filter.name).toBeInstanceOf(RegExp);
     expect(filter.basePrice).toEqual({ $gt: 100 });
+  });
+});
+
+describe('sanitizeQueryFilter', () => {
+  it('bỏ toán tử nguy hiểm, giữ filter thường và $exists', () => {
+    const { filter } = aqp('$where=sleep(5000)&images.0=&basePrice>100&name=ao');
+    sanitizeQueryFilter(filter);
+    expect(filter).toEqual({
+      'images.0': { $exists: true },
+      basePrice: { $gt: 100 },
+      name: 'ao',
+    });
+  });
+
+  it.each([
+    ['field=/regex/', { name: '/(a+)+$/' }],
+    ['regex trong danh sách $in', { name: 'a,/(a+)+$/' }],
+    ['$regex trong filter JSON', { filter: '{"name":{"$regex":"(a+)+$"}}' }],
+    ['$regex lồng trong $or', { filter: '{"$or":[{"name":{"$regex":"a"}}]}' }],
+  ])('báo 400 khi có %s', (_name, query) => {
+    const { filter } = aqp(query as any);
+    expect(() => sanitizeQueryFilter(filter)).toThrow(BadRequestException);
   });
 });
 

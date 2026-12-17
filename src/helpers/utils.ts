@@ -95,6 +95,16 @@ export function assertNoRegexFilter(filter: unknown): void {
   }
 }
 
+/**
+ * Làm sạch filter do aqp parse từ URL: bỏ toán tử chạy JavaScript và báo 400 khi có regex.
+ * Mọi API list nhận query từ client phải gọi hàm này ngay sau aqp, trước khi gán
+ * filter do server tạo (regex từ escapeRegex, $expr...).
+ */
+export function sanitizeQueryFilter(filter: unknown): void {
+  stripUnsafeOperators(filter);
+  assertNoRegexFilter(filter);
+}
+
 /** Escape ký tự đặc biệt để chuỗi người dùng gõ được so khớp nguyên văn trong regex */
 export function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

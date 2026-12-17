@@ -17,7 +17,7 @@ import {
   isDuplicateKeyErrorHelper,
   MAX_PAGE_SIZE,
   readQueryString,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 
@@ -101,9 +101,9 @@ export class CouponService {
     const { filter, sort } = aqp(rest as Record<string, string>);
     delete filter.current;
     delete filter.pageSize;
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
 
-    // Gán sau stripUnsafeOperators: điều kiện trạng thái dùng $expr do server tạo
+    // Gán sau sanitizeQueryFilter: điều kiện trạng thái dùng $expr do server tạo
     if (status) Object.assign(filter, couponStatusFilter(status, new Date()));
     if (search) filter.code = new RegExp(escapeRegex(search), 'i');
 

@@ -304,6 +304,21 @@ describe('RefundsService', () => {
         createdAt: { $gte: new Date('2026-12-01T00:00:00Z') },
       });
     });
+
+    it('báo 400 khi khách hoặc admin gửi regex qua query', async () => {
+      mockList();
+      await expect(
+        service.findAllForUser('user-1', { orderCode: '/(a+)+$/' }, 1, 10),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.findAllForAdmin(
+          { filter: '{"reason":{"$regex":"(a+)+$"}}' },
+          1,
+          10,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(refundModel.find).not.toHaveBeenCalled();
+    });
   });
 
   describe('create', () => {

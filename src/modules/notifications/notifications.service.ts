@@ -9,7 +9,7 @@ import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { UserRole } from '../../common/enums/user-role.enum.js';
 import {
   MAX_PAGE_SIZE,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { User, UserDocument } from '../users/schemas/user.schema.js';
@@ -304,7 +304,7 @@ export class NotificationsService {
     pageSize: number,
   ) {
     const { filter } = aqp(query);
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
     delete filter.current;
     delete filter.pageSize;
     // Gán sau khi parse để user không đọc được thông báo của người khác

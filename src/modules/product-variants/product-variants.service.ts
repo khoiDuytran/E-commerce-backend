@@ -17,7 +17,7 @@ import {
   removeQueryField,
   resolvePriceUpdate,
   validateIdFilter,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { CloudinaryService } from '../cloudinary/cloudinary.service.js';
@@ -86,7 +86,7 @@ export class ProductVariantsService {
     includeCost = false,
   ) {
     const { filter, sort } = aqp(query as Record<string, string>);
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
     if (!includeCost) removeQueryField(filter, sort, 'costPrice');
     validateIdFilter(filter, 'product');
     delete filter.current;

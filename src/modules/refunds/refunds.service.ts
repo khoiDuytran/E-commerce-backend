@@ -23,7 +23,7 @@ import {
   escapeRegex,
   readQueryDate,
   readQueryString,
-  stripUnsafeOperators,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { restockItem } from '../../helpers/product-stock.js';
@@ -133,7 +133,7 @@ export class RefundsService implements OnModuleInit {
     }
 
     const { filter, sort } = aqp(rest);
-    stripUnsafeOperators(filter);
+    sanitizeQueryFilter(filter);
     delete filter.current;
     delete filter.pageSize;
 

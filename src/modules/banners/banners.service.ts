@@ -9,7 +9,9 @@ import { Model } from 'mongoose';
 import { CloudinaryService } from '../cloudinary/cloudinary.service.js';
 import {
   MAX_PAGE_SIZE,
-  stripUnsafeOperators,
+  escapeRegex,
+  readQueryString,
+  sanitizeQueryFilter,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
 import { CreateBannerDto } from './dto/create-banner.dto.js';
@@ -53,11 +55,21 @@ export class BannersService {
     return { message: 'Tạo banner thành công', banner };
   }
 
-  async findAll(query: string, current: number, pageSize: number) {
-    const { filter, sort } = aqp(query);
-    stripUnsafeOperators(filter);
+  async findAll(
+    query: Record<string, unknown>,
+    current: number,
+    pageSize: number,
+  ) {
+    // search tìm theo tiêu đề, escape ở server thay vì nhận regex từ client
+    const search = readQueryString(query, 'search');
+    const rest = { ...query };
+    delete rest.search;
+
+    const { filter, sort } = aqp(rest as Record<string, string>);
+    sanitizeQueryFilter(filter);
     delete filter.current;
     delete filter.pageSize;
+    if (search) filter.title = new RegExp(escapeRegex(search), 'i');
 
     if (!current || current < 1) current = 1;
     pageSize =

@@ -20,7 +20,7 @@ Thêm module mới: dùng skill `add-backend-module`. Sửa order, payment, refu
 ## Bẫy đã gặp
 
 - `@Prop({ type: Types.ObjectId })` bị `@nestjs/mongoose` hiểu là `Mixed`, nên Mongoose không ép kiểu: dữ liệu hiện có trộn cả chuỗi và ObjectId. Lọc theo field tham chiếu ở catalog dùng `matchIdInAnyForm`. Đừng đổi schema nếu chưa migrate dữ liệu, vì query sẽ không còn khớp các bản ghi lưu dạng chuỗi.
-- `aqp` chuyển nguyên `$where`, `$expr` từ URL vào filter. Mọi API list nhận query từ client phải gọi `stripUnsafeOperators`. Tham số tự xử lý (như `search`, khoảng ngày) phải tách khỏi query trước khi đưa vào `aqp`, đọc bằng `readQueryString`/`readQueryDate`, và escape bằng `escapeRegex` trước khi tạo regex.
+- `aqp` chuyển nguyên `$where`, `$expr` từ URL vào filter, và biến `field=/.../` hoặc `$regex` trong tham số `filter` thành regex (nguy cơ ReDoS). Mọi API list nhận query từ client phải gọi `sanitizeQueryFilter` ngay sau `aqp`: hàm này bỏ toán tử nguy hiểm và trả 400 khi có regex. Filter do server tạo (regex đã escape, `$expr`) gán sau bước này. Tìm kiếm dùng tham số `search`, không gửi regex từ frontend. Tham số tự xử lý (như `search`, khoảng ngày) phải tách khỏi query trước khi đưa vào `aqp`, đọc bằng `readQueryString`/`readQueryDate`, và escape bằng `escapeRegex` trước khi tạo regex.
 - `Order.paymentStatus` (`PaymentStatus`) và `Payment.status` (`PaymentTransactionStatus`) là hai enum khác nhau. `updateOne` không chạy validator nên giá trị sai vẫn được lưu.
 - `expiresIn` dạng số của JWT tính bằng giây, còn `parseDurationToMs` trả về mili-giây.
 - Tiền VND phải là số nguyên. Làm tròn trước khi lưu.

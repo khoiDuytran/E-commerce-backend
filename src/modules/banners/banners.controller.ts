@@ -32,7 +32,7 @@ export class BannersController {
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
   findAll(
-    @Query() query: string,
+    @Query() query: Record<string, unknown>,
     @Query('current') current: string,
     @Query('pageSize') pageSize: string,
   ) {

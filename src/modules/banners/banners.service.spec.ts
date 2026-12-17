@@ -75,6 +75,34 @@ describe('BannersService', () => {
     });
   });
 
+  describe('findAll', () => {
+    const mockList = () => {
+      const chain = {
+        limit: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockResolvedValue([]),
+      };
+      bannerModel.countDocuments = vi.fn().mockResolvedValue(0);
+      bannerModel.find.mockReturnValue(chain);
+    };
+
+    it('search tìm theo tiêu đề, ký tự đặc biệt khớp nguyên văn', async () => {
+      mockList();
+      await service.findAll({ search: ' Sale (50%) ', isActive: 'true' }, 1, 10);
+      const filter = bannerModel.find.mock.calls[0][0];
+      expect(filter.isActive).toBe(true);
+      expect(filter.title).toEqual(/Sale \(50%\)/i);
+    });
+
+    it('báo 400 khi client gửi regex', async () => {
+      mockList();
+      await expect(
+        service.findAll({ title: '/(a+)+$/' }, 1, 10),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(bannerModel.find).not.toHaveBeenCalled();
+    });
+  });
+
   describe('findActive', () => {
     it('chỉ lấy banner đang bật theo thứ tự hiển thị', async () => {
       const query = {
