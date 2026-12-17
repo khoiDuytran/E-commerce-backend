@@ -80,17 +80,30 @@ export class ProductVariantsService {
 
   /** includeCost: chỉ endpoint admin mới lấy kèm giá nhập */
   async findAll(
-    query: string,
+    query: Record<string, unknown>,
     current: number,
     pageSize: number,
     includeCost = false,
   ) {
-    const { filter, sort } = aqp(query);
+    const { filter, sort } = aqp(query as Record<string, string>);
     stripUnsafeOperators(filter);
     if (!includeCost) removeQueryField(filter, sort, 'costPrice');
     validateIdFilter(filter, 'product');
     delete filter.current;
     delete filter.pageSize;
+
+    // API public chỉ trả biến thể đang bán của sản phẩm đang bán
+    if (!includeCost) {
+      filter.isActive = true;
+      const activeProductIds = await this.productModel
+        .find({ isActive: true })
+        .distinct('_id');
+      // Ghép bằng $and để vẫn giữ điều kiện product client gửi (như id một sản phẩm)
+      filter.$and = [
+        ...(Array.isArray(filter.$and) ? filter.$and : []),
+        { product: { $in: activeProductIds } },
+      ];
+    }
 
     if (!current || current < 1) current = 1;
     pageSize =
@@ -113,12 +126,14 @@ export class ProductVariantsService {
     };
   }
 
-  async findOne(id: string) {
+  /** onlyActive: API public không trả biến thể ẩn hoặc thuộc sản phẩm ẩn */
+  async findOne(id: string, onlyActive = false) {
     validateObjectIdHelper(id);
     const variant = await this.productVariantModel
-      .findById(id)
+      .findOne({ _id: id, ...(onlyActive && { isActive: true }) })
       .populate('product');
-    if (!variant) {
+    const product = variant?.product as unknown as { isActive?: boolean };
+    if (!variant || (onlyActive && !product?.isActive)) {
       throw new NotFoundException('Không tìm thấy biến thể sản phẩm');
     }
     return variant;

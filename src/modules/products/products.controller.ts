@@ -30,7 +30,7 @@ export class ProductController {
   @Public()
   @Get()
   findAll(
-    @Query() query: string,
+    @Query() query: Record<string, unknown>,
     @Query('current') current: string,
     @Query('pageSize') pageSize: string,
   ) {
@@ -42,7 +42,7 @@ export class ProductController {
   @UseGuards(RolesGuard)
   @Roles(UserRole.ADMIN)
   findAllForAdmin(
-    @Query() query: string,
+    @Query() query: Record<string, unknown>,
     @Query('current') current: string,
     @Query('pageSize') pageSize: string,
   ) {
@@ -59,7 +59,7 @@ export class ProductController {
   @Public()
   @Get(':id')
   findOne(@Param('id') id: string) {
-    return this.productService.findOne(id);
+    return this.productService.findOne(id, true);
   }
 
   @Patch()

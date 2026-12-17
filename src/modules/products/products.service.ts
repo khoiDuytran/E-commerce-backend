@@ -30,15 +30,24 @@ import {
 } from '../wishlist/schemas/wishlist.schema.js';
 import {
   assertOriginalPrice,
+  escapeRegex,
   isDuplicateKeyErrorHelper,
   MAX_PAGE_SIZE,
   nullFieldsToUnset,
+  readQueryString,
   removeQueryField,
   resolvePriceUpdate,
   validateIdFilter,
   stripUnsafeOperators,
   validateObjectIdHelper,
 } from '../../helpers/utils.js';
+
+// Tình trạng kho để lọc, cùng ngưỡng với thẻ thống kê và thông báo sắp hết hàng
+const STOCK_STATUS_FILTERS: Record<string, Record<string, number>> = {
+  in: { $gt: LOW_STOCK_THRESHOLD },
+  low: { $gt: 0, $lte: LOW_STOCK_THRESHOLD },
+  out: { $lte: 0 },
+};
 
 @Injectable()
 export class ProductService {
@@ -101,17 +110,36 @@ export class ProductService {
 
   /** includeCost: chỉ endpoint admin mới lấy kèm giá nhập */
   async findAll(
-    query: string,
+    query: Record<string, unknown>,
     current: number,
     pageSize: number,
     includeCost = false,
   ) {
-    const { filter, sort } = aqp(query);
+    // search và stockStatus là tham số riêng, không đi qua aqp
+    const search = readQueryString(query, 'search');
+    const stockStatus = readQueryString(query, 'stockStatus');
+    if (
+      stockStatus !== undefined &&
+      !Object.hasOwn(STOCK_STATUS_FILTERS, stockStatus)
+    ) {
+      throw new BadRequestException('Tình trạng kho không hợp lệ');
+    }
+    const rest = { ...query };
+    delete rest.search;
+    delete rest.stockStatus;
+
+    const { filter, sort } = aqp(rest as Record<string, string>);
     stripUnsafeOperators(filter);
     if (!includeCost) removeQueryField(filter, sort, 'costPrice');
     validateIdFilter(filter, 'category');
     delete filter.current;
     delete filter.pageSize;
+
+    // Gán sau aqp để ghi đè giá trị client gửi cùng tên
+    // API public chỉ trả sản phẩm đang bán, client không xem được sản phẩm ẩn
+    if (!includeCost) filter.isActive = true;
+    if (stockStatus) filter.stock = STOCK_STATUS_FILTERS[stockStatus];
+    if (search) filter.name = new RegExp(escapeRegex(search), 'i');
 
     if (!current || current < 1) current = 1;
     pageSize =
@@ -154,10 +182,13 @@ export class ProductService {
     };
   }
 
-  async findOne(id: string) {
+  /** onlyActive: API public không trả sản phẩm đang ẩn (báo như không tồn tại) */
+  async findOne(id: string, onlyActive = false) {
     validateObjectIdHelper(id);
 
-    const product = await this.productModel.findById(id).populate('category');
+    const product = await this.productModel
+      .findOne({ _id: id, ...(onlyActive && { isActive: true }) })
+      .populate('category');
 
     if (!product) {
       throw new NotFoundException('Không tìm thấy sản phẩm');

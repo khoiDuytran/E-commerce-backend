@@ -24,6 +24,8 @@ Thêm module mới: dùng skill `add-backend-module`. Sửa order, payment, refu
 - `Order.paymentStatus` (`PaymentStatus`) và `Payment.status` (`PaymentTransactionStatus`) là hai enum khác nhau. `updateOne` không chạy validator nên giá trị sai vẫn được lưu.
 - `expiresIn` dạng số của JWT tính bằng giây, còn `parseDurationToMs` trả về mili-giây.
 - Tiền VND phải là số nguyên. Làm tròn trước khi lưu.
+- Ngày của coupon tính theo giờ Việt Nam: ngày bắt đầu lưu 00:00, ngày kết thúc lưu 23:59:59.999 (+07:00), qua `toCouponBoundary`. Lưu chuỗi `YYYY-MM-DD` thẳng vào Date sẽ thành 00:00 UTC và mã hết hạn lúc 07:00 sáng ngày cuối.
+- API public của product và product-variants phải tự ép `isActive: true` (cả sản phẩm cha của biến thể), không dựa vào client gửi filter.
 - Promise của `mailerService.sendMail` phải có `await` và xử lý lỗi. Unhandled rejection có thể làm sập process.
 - Mongoose 9 không dùng option `new: true`. Dùng `returnDocument: 'after'`.
 - `dist/` phải chạy được khi không có `src/`, nên asset đọc từ `import.meta.dirname` và khai báo trong `assets` của `nest-cli.json`.
