@@ -41,9 +41,10 @@ export class ShippingAddressDto {
   @IsNotEmpty()
   province: string;
 
+  // Danh mục 2 cấp từ 01/07/2025 không còn quận/huyện; chỉ địa chỉ cũ mới có
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  district: string;
+  district?: string;
 
   @IsString()
   @IsNotEmpty()

@@ -69,7 +69,7 @@ export class AddressesService {
   }
 
   async update(userId: string, updateAddressDto: UpdateAddressDto) {
-    const { _id, ...updateData } = updateAddressDto;
+    const { _id, district, ...updateData } = updateAddressDto;
 
     await this.findOwnedOrThrow(_id, userId);
 
@@ -79,7 +79,12 @@ export class AddressesService {
 
     const updated = await this.addressModel.findByIdAndUpdate(
       _id,
-      { ...updateData },
+      // DTO luôn gửi đủ địa chỉ: không có quận/huyện nghĩa là khách đã chuyển sang
+      // danh mục 2 cấp, phải xoá giá trị cũ để không ghép nhầm hai địa chỉ
+      {
+        ...updateData,
+        ...(district ? { district } : { $unset: { district: 1 } }),
+      },
       { returnDocument: 'after', runValidators: true },
     );
 

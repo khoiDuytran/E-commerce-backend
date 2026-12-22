@@ -82,7 +82,7 @@ interface OrderWriteInput {
     fullName: string;
     phone: string;
     province: string;
-    district: string;
+    district?: string;
     ward: string;
     detail: string;
   };
@@ -345,7 +345,7 @@ export class OrdersService implements OnModuleInit {
       fullName: string;
       phone: string;
       province: string;
-      district: string;
+      district?: string;
       ward: string;
       detail: string;
     };

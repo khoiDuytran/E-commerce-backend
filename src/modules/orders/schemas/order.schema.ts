@@ -49,8 +49,9 @@ export class ShippingAddress {
   @Prop({ required: true, trim: true })
   province: string;
 
-  @Prop({ required: true, trim: true })
-  district: string;
+  // Danh mục 2 cấp từ 01/07/2025 không còn quận/huyện; chỉ địa chỉ cũ mới có
+  @Prop({ trim: true })
+  district?: string;
 
   @Prop({ required: true, trim: true })
   ward: string;
