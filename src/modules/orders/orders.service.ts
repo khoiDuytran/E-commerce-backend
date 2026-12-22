@@ -876,14 +876,18 @@ export class OrdersService implements OnModuleInit {
       throw new BadRequestException('Không có thông tin hợp lệ để cập nhật');
     }
 
-    const updated = await this.orderModel.findByIdAndUpdate(
-      _id,
+    // Chỉ ghi khi đơn vẫn ở trạng thái đã kiểm tra ở trên. Nếu không, đơn vừa bị
+    // huỷ (đã hoàn kho) có thể bị ghi đè thành CONFIRMED mà kho không trừ lại
+    const updated = await this.orderModel.findOneAndUpdate(
+      { _id, status: order.status },
       allowedUpdateData,
       { returnDocument: 'after', runValidators: true },
     );
 
     if (!updated) {
-      throw new NotFoundException('Không tìm thấy đơn hàng');
+      throw new BadRequestException(
+        'Đơn hàng vừa được cập nhật. Vui lòng tải lại',
+      );
     }
 
     // Đồng bộ trạng thái sang Payment để 2 collection không bị lệch nhau

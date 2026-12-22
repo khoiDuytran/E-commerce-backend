@@ -48,7 +48,6 @@ describe('OrdersService', () => {
     orderModel = {
       findById: vi.fn(),
       findOneAndUpdate: vi.fn(),
-      findByIdAndUpdate: vi.fn(),
       findByIdAndDelete: vi.fn(),
       // Giả lập document: toObject không liệt kê để so sánh bằng nhau như object thường.
       // Service gọi create([doc], { session }) nên nhận và trả về mảng
@@ -1228,7 +1227,7 @@ describe('OrdersService', () => {
         user: USER_ID,
         status: OrderStatus.DELIVERED,
       });
-      orderModel.findByIdAndUpdate.mockResolvedValue({ _id: ORDER_ID });
+      orderModel.findOneAndUpdate.mockResolvedValue({ _id: ORDER_ID });
       paymentModel.findOne.mockResolvedValue({
         _id: 'payment-1',
         paymentMethod: PaymentMethod.COD,
@@ -1259,6 +1258,58 @@ describe('OrdersService', () => {
     });
   });
 
+  describe('update khi đơn vừa bị request khác đổi trạng thái', () => {
+    it('chỉ ghi khi đơn còn ở trạng thái đã kiểm tra', async () => {
+      const pending = {
+        _id: ORDER_ID,
+        user: USER_ID,
+        status: OrderStatus.PENDING,
+      };
+      orderModel.findById.mockResolvedValue(pending);
+      orderModel.findOneAndUpdate.mockResolvedValue({
+        ...pending,
+        status: OrderStatus.CONFIRMED,
+      });
+
+      await service.update(USER_ID, UserRole.ADMIN, {
+        _id: ORDER_ID,
+        status: OrderStatus.CONFIRMED,
+      });
+
+      expect(orderModel.findOneAndUpdate).toHaveBeenCalledWith(
+        { _id: ORDER_ID, status: OrderStatus.PENDING },
+        { status: OrderStatus.CONFIRMED },
+        expect.objectContaining({ returnDocument: 'after' }),
+      );
+    });
+
+    it('đơn vừa bị huỷ thì báo lỗi, không ghi payment và không báo khách', async () => {
+      orderModel.findById.mockResolvedValue({
+        _id: ORDER_ID,
+        user: USER_ID,
+        status: OrderStatus.PENDING,
+        paymentStatus: PaymentStatus.UNPAID,
+      });
+      paymentModel.findOne.mockResolvedValue({
+        _id: 'payment-1',
+        paymentMethod: PaymentMethod.COD,
+      });
+      orderModel.findOneAndUpdate.mockResolvedValue(null);
+
+      await expect(
+        service.update(USER_ID, UserRole.ADMIN, {
+          _id: ORDER_ID,
+          status: OrderStatus.CONFIRMED,
+          paymentStatus: PaymentStatus.PAID,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(paymentModel.updateOne).not.toHaveBeenCalled();
+      expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+      expect(notificationsService.notifyPaymentStatus).not.toHaveBeenCalled();
+    });
+  });
+
   describe('update status notifications', () => {
     const confirmed = {
       _id: ORDER_ID,
@@ -1271,7 +1322,7 @@ describe('OrdersService', () => {
     it('notifies the customer when admin moves the order forward', async () => {
       orderModel.findById.mockResolvedValue(confirmed);
       const shipping = { ...confirmed, status: OrderStatus.SHIPPING };
-      orderModel.findByIdAndUpdate.mockResolvedValue(shipping);
+      orderModel.findOneAndUpdate.mockResolvedValue(shipping);
 
       await service.update(USER_ID, UserRole.ADMIN, {
         _id: ORDER_ID,
@@ -1289,7 +1340,7 @@ describe('OrdersService', () => {
         ...confirmed,
         status: OrderStatus.PENDING,
       });
-      orderModel.findByIdAndUpdate.mockResolvedValue({
+      orderModel.findOneAndUpdate.mockResolvedValue({
         ...confirmed,
         status: OrderStatus.PENDING,
       });
@@ -1305,7 +1356,7 @@ describe('OrdersService', () => {
     it('notifies when a COD order is marked as paid', async () => {
       orderModel.findById.mockResolvedValue(confirmed);
       const paid = { ...confirmed, paymentStatus: PaymentStatus.PAID };
-      orderModel.findByIdAndUpdate.mockResolvedValue(paid);
+      orderModel.findOneAndUpdate.mockResolvedValue(paid);
       paymentModel.findOne.mockResolvedValue({
         _id: 'payment-1',
         paymentMethod: PaymentMethod.COD,
