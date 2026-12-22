@@ -438,7 +438,10 @@ describe('PaymentsService', () => {
         'ORD-1',
         84999,
         '20260101120000',
+        // Link hết hạn đúng lúc với hạn mới của payment
+        (payment as any).expiresAt,
       );
+      expect((payment as any).expiresAt.getTime()).toBeGreaterThan(Date.now());
     });
   });
 
@@ -452,6 +455,7 @@ describe('PaymentsService', () => {
       'ORD-1',
       84999,
       '20251231235959',
+      undefined,
     );
   });
 
@@ -473,7 +477,27 @@ describe('PaymentsService', () => {
       'ORD-1',
       84999,
       '20251231000000',
+      undefined,
     );
+  });
+
+  it('cấp link kèm hạn thanh toán khi payment còn hạn, không cấp khi đã quá hạn', async () => {
+    const expiresAt = new Date(Date.now() + 60_000);
+    paymentModel.findById.mockResolvedValue(
+      makePayment({ vnpCreateDate: '20251231235959', expiresAt }),
+    );
+    const open: any = await service.findOne(PAYMENT_ID, USER_ID);
+    expect(open.paymentInfo.checkoutUrl).toBe('https://pay');
+    expect(vnpayService.getPaymentInfo.mock.calls[0][3]).toBe(expiresAt);
+
+    paymentModel.findById.mockResolvedValue(
+      makePayment({
+        vnpCreateDate: '20251231235959',
+        expiresAt: new Date(Date.now() - 1000),
+      }),
+    );
+    const expired: any = await service.findOne(PAYMENT_ID, USER_ID);
+    expect(expired.paymentInfo).toBeUndefined();
   });
 
   it('does not expose a checkout link once the payment is no longer pending', async () => {

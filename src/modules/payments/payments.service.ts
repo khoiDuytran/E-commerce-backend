@@ -77,10 +77,12 @@ export class PaymentsService implements OnModuleInit {
   }
 
   private async paymentView(payment: PaymentDocument) {
-    // Chỉ cấp link thanh toán khi giao dịch còn đang chờ
+    // Chỉ cấp link thanh toán khi giao dịch còn đang chờ và chưa quá hạn.
+    // Quá hạn mà đơn còn mở thì khách dùng retry để mở lượt thanh toán mới
     if (
       payment.paymentMethod !== PaymentMethod.VNPAY ||
-      payment.status !== PaymentTransactionStatus.PENDING
+      payment.status !== PaymentTransactionStatus.PENDING ||
+      (payment.expiresAt && payment.expiresAt.getTime() <= Date.now())
     ) {
       return { payment };
     }
@@ -102,6 +104,7 @@ export class PaymentsService implements OnModuleInit {
         payment.orderCode,
         payment.amount,
         payment.vnpCreateDate!,
+        payment.expiresAt,
       ),
     };
   }

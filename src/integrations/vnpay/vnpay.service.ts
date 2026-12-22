@@ -28,13 +28,21 @@ export class VnpayService {
   /**
    * createDate phải là giá trị đã lưu của lượt thanh toán, để mọi link cấp
    * cho cùng một lượt đều có cùng vnp_CreateDate mà API hoàn tiền yêu cầu.
+   * expiresAt là hạn thanh toán đã lưu, để VNPay từ chối link quá hạn thay vì
+   * nhận tiền cho đơn đã tự huỷ. Payment cũ không có hạn thì không gửi.
    */
   getPaymentInfo(
     orderCode: string,
     amount: number,
     createDate: string,
+    expiresAt?: Date,
   ): VnpayPaymentInfo {
-    const params = this.buildPaymentParams(orderCode, amount, createDate);
+    const params = this.buildPaymentParams(
+      orderCode,
+      amount,
+      createDate,
+      expiresAt,
+    );
     const query = this.buildQuery(params); // đã encode, sort
     const secureHash = this.sign(query); // ký đúng chuỗi này
     return {
@@ -142,6 +150,7 @@ export class VnpayService {
     orderCode: string,
     amount: number,
     createDate: string,
+    expiresAt?: Date,
   ) {
     return {
       vnp_Version: '2.1.0',
@@ -149,6 +158,7 @@ export class VnpayService {
       vnp_TmnCode: this.requiredConfig('VNPAY_TMN_CODE'),
       vnp_Amount: String(Math.round(amount * 100)),
       vnp_CreateDate: createDate,
+      ...(expiresAt && { vnp_ExpireDate: this.formatDate(expiresAt) }),
       vnp_CurrCode: 'VND',
       vnp_IpAddr: this.configService.get<string>('VNPAY_IP_ADDR', '127.0.0.1'),
       vnp_Locale: 'vn',
