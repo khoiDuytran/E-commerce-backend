@@ -39,6 +39,11 @@ export class Refund {
 
   @Prop({ type: Object })
   gatewayResponse?: Record<string, any>; // response hoàn tiền của cổng thanh toán
+
+  // Lần gần nhất gọi hoàn tiền VNPay mà chưa có kết luận (timeout, server sập...).
+  // Còn giá trị này thì phải hỏi VNPay trước, không được gửi hoàn tiền ngay
+  @Prop()
+  gatewayPendingAt?: Date;
 }
 
 export const RefundSchema = SchemaFactory.createForClass(Refund);

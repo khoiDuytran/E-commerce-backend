@@ -9,7 +9,8 @@ import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
 import { PaymentStatus } from '../../common/enums/payment-status.enum.js';
 import { PaymentTransactionStatus } from '../../common/enums/payment-transaction-status.enum.js';
 import { RefundStatus } from '../../common/enums/refund-status.enum.js';
-import { RefundsService } from './refunds.service.js';
+import { VnpayRefundRejectedError } from '../../integrations/vnpay/vnpay.service.js';
+import { GATEWAY_LOCK_MS, RefundsService } from './refunds.service.js';
 
 const USER_ID = '507f1f77bcf86cd799439011';
 const REFUND_ID = '507f1f77bcf86cd799439012';
@@ -61,6 +62,7 @@ describe('RefundsService', () => {
     variantModel = { findByIdAndUpdate: vi.fn() };
     vnpayService = {
       refund: vi.fn().mockResolvedValue({ vnp_ResponseCode: '00' }),
+      queryRefund: vi.fn(),
     };
     service = new RefundsService(
       refundModel,
@@ -189,21 +191,151 @@ describe('RefundsService', () => {
     });
   });
 
-  it('reverts the status when VNPay rejects the refund', async () => {
+  it('VNPay từ chối rõ ràng: bỏ đánh dấu chờ, refund giữ RECEIVED để thử lại', async () => {
     mockRefund(RefundStatus.RECEIVED);
     paymentModel.findOne.mockResolvedValue(vnpayPayment());
-    vnpayService.refund.mockRejectedValue(new Error('rejected'));
+    vnpayService.refund.mockRejectedValue(new VnpayRefundRejectedError('95'));
 
     await expect(
       service.update(REFUND_ID, { status: RefundStatus.REFUNDED }),
     ).rejects.toThrow(BadGatewayException);
 
-    expect(refundModel.updateOne).toHaveBeenCalledWith(
-      { _id: REFUND_ID },
-      { status: RefundStatus.RECEIVED, $unset: { refundedAt: 1 } },
+    const lock = refundModel.findOneAndUpdate.mock.calls[0][1].gatewayPendingAt;
+    expect(refundModel.updateOne).toHaveBeenCalledExactlyOnceWith(
+      { _id: REFUND_ID, gatewayPendingAt: lock },
+      { $unset: { gatewayPendingAt: 1 } },
     );
     expect(orderModel.findByIdAndUpdate).not.toHaveBeenCalled();
     expect(notificationsService.notifyOrderStatus).not.toHaveBeenCalled();
+  });
+
+  describe('chưa rõ kết quả hoàn tiền VNPay', () => {
+    const mockPending = (age: number, extra = {}) => {
+      const gatewayPendingAt = new Date(Date.now() - age);
+      const doc = {
+        _id: REFUND_ID,
+        orderId: 'order-1',
+        status: RefundStatus.RECEIVED,
+        gatewayPendingAt,
+        ...extra,
+      };
+      refundModel.findById.mockResolvedValue(doc);
+      refundModel.findOneAndUpdate.mockResolvedValue(doc);
+      paymentModel.findOne.mockResolvedValue(vnpayPayment());
+      return gatewayPendingAt;
+    };
+    const refundAgain = () =>
+      service.update(REFUND_ID, { status: RefundStatus.REFUNDED });
+
+    it('timeout: giữ đánh dấu chờ, không báo đã hoàn, không đụng đến đơn', async () => {
+      mockRefund(RefundStatus.RECEIVED);
+      paymentModel.findOne.mockResolvedValue(vnpayPayment());
+      vnpayService.refund.mockRejectedValue(new Error('timeout'));
+
+      await expect(refundAgain()).rejects.toThrow(BadGatewayException);
+
+      expect(refundModel.findOneAndUpdate).toHaveBeenCalledExactlyOnceWith(
+        {
+          _id: REFUND_ID,
+          status: RefundStatus.RECEIVED,
+          gatewayPendingAt: null,
+        },
+        { gatewayPendingAt: expect.any(Date) },
+        { returnDocument: 'after' },
+      );
+      expect(refundModel.updateOne).not.toHaveBeenCalled();
+      expect(orderModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('bấm lại, VNPay báo đã hoàn: chỉ cập nhật đơn, không gửi hoàn lần hai', async () => {
+      const pendingAt = mockPending(GATEWAY_LOCK_MS + 1000);
+      const response = { vnp_TransactionType: '02' };
+      vnpayService.queryRefund.mockResolvedValue({
+        state: 'REFUNDED',
+        response,
+      });
+
+      await refundAgain();
+
+      expect(refundModel.findOneAndUpdate.mock.calls[0][0]).toEqual({
+        _id: REFUND_ID,
+        status: RefundStatus.RECEIVED,
+        gatewayPendingAt: pendingAt,
+      });
+      expect(vnpayService.queryRefund).toHaveBeenCalledWith(
+        'ORD-1',
+        '20260101115500',
+      );
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+      expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith('order-1', {
+        status: OrderStatus.REFUNDED,
+        paymentStatus: PaymentStatus.REFUNDED,
+      });
+      expect(refundModel.findOneAndUpdate.mock.lastCall![1]).toEqual({
+        status: RefundStatus.REFUNDED,
+        refundedAt: expect.any(Date),
+        $unset: { gatewayPendingAt: 1 },
+      });
+    });
+
+    it('bấm lại, VNPay báo chưa hoàn: gửi hoàn đúng một lần', async () => {
+      mockPending(GATEWAY_LOCK_MS + 1000);
+      vnpayService.queryRefund.mockResolvedValue({
+        state: 'NOT_REFUNDED',
+        response: {},
+      });
+
+      await refundAgain();
+
+      expect(vnpayService.refund).toHaveBeenCalledOnce();
+      expect(orderModel.findByIdAndUpdate).toHaveBeenCalled();
+    });
+
+    it.each([
+      ['không rõ', () => Promise.resolve({ state: 'UNKNOWN', response: {} })],
+      ['bị lỗi mạng', () => Promise.reject(new Error('timeout'))],
+    ])('truy vấn %s: dừng, không gửi hoàn', async (_name, query) => {
+      mockPending(GATEWAY_LOCK_MS + 1000);
+      vnpayService.queryRefund.mockImplementation(query);
+
+      await expect(refundAgain()).rejects.toThrow(BadGatewayException);
+
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+      expect(refundModel.updateOne).not.toHaveBeenCalled();
+      expect(orderModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('lần trước còn đang gọi VNPay thì từ chối ngay', async () => {
+      mockPending(1000);
+
+      await expect(refundAgain()).rejects.toThrow(BadRequestException);
+
+      expect(refundModel.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(vnpayService.queryRefund).not.toHaveBeenCalled();
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+    });
+
+    it('thua request bấm cùng lúc thì không gọi VNPay', async () => {
+      mockPending(GATEWAY_LOCK_MS + 1000);
+      refundModel.findOneAndUpdate.mockResolvedValue(null);
+
+      await expect(refundAgain()).rejects.toThrow(BadRequestException);
+
+      expect(vnpayService.queryRefund).not.toHaveBeenCalled();
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+    });
+
+    it('đã lưu phản hồi thành công từ lần trước: không gọi VNPay nữa', async () => {
+      mockPending(GATEWAY_LOCK_MS + 1000, {
+        gatewayResponse: { vnp_ResponseCode: '00' },
+      });
+
+      await refundAgain();
+
+      expect(vnpayService.queryRefund).not.toHaveBeenCalled();
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+      expect(orderModel.findByIdAndUpdate).toHaveBeenCalled();
+    });
   });
 
   it.each([
@@ -516,11 +648,15 @@ describe('RefundsService', () => {
       });
       // VNPay không bao giờ nằm trong transaction (có thể bị chạy lại)
       expect(events).toEqual(['vnpay', 'begin', 'commit', 'notify']);
+      // Lưu phản hồi ngay, ngoài transaction, để còn lại khi cập nhật đơn lỗi
       expect(refundModel.updateOne).toHaveBeenCalledWith(
         { _id: REFUND_ID },
         { gatewayResponse: { vnp_ResponseCode: '00' } },
-        { session: SESSION },
       );
+      expect(refundModel.findOneAndUpdate.mock.lastCall![2]).toEqual({
+        returnDocument: 'after',
+        session: SESSION,
+      });
       expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith(
         'order-1',
         { status: OrderStatus.REFUNDED, paymentStatus: PaymentStatus.REFUNDED },
@@ -528,7 +664,7 @@ describe('RefundsService', () => {
       );
     });
 
-    it('VNPay đã hoàn tiền mà ghi đơn lỗi: không trả refund về trạng thái cũ (tránh hoàn 2 lần), báo lỗi rõ', async () => {
+    it('VNPay đã hoàn tiền mà ghi đơn lỗi: giữ phản hồi và đánh dấu chờ (tránh hoàn 2 lần), báo lỗi rõ', async () => {
       mockRefund(RefundStatus.RECEIVED);
       paymentModel.findOne.mockResolvedValue(vnpayPayment());
       orderModel.findByIdAndUpdate.mockRejectedValue(new Error('db down'));
@@ -537,18 +673,18 @@ describe('RefundsService', () => {
         txService.update(REFUND_ID, { status: RefundStatus.REFUNDED }),
       ).rejects.toThrow(InternalServerErrorException);
 
-      // updateOne chỉ được gọi để lưu gatewayResponse, không có lệnh trả trạng thái
-      expect(refundModel.updateOne).not.toHaveBeenCalledWith(
+      // updateOne chỉ được gọi để lưu gatewayResponse, không bỏ đánh dấu chờ
+      expect(refundModel.updateOne).toHaveBeenCalledExactlyOnceWith(
         { _id: REFUND_ID },
-        expect.objectContaining({ status: RefundStatus.RECEIVED }),
+        { gatewayResponse: { vnp_ResponseCode: '00' } },
       );
       expect(events).not.toContain('notify');
     });
 
-    it('VNPay từ chối thì trả trạng thái về, không mở transaction ghi đơn', async () => {
+    it('VNPay từ chối thì bỏ đánh dấu chờ, không mở transaction ghi đơn', async () => {
       mockRefund(RefundStatus.RECEIVED);
       paymentModel.findOne.mockResolvedValue(vnpayPayment());
-      vnpayService.refund.mockRejectedValue(new Error('rejected'));
+      vnpayService.refund.mockRejectedValue(new VnpayRefundRejectedError('95'));
 
       await expect(
         txService.update(REFUND_ID, { status: RefundStatus.REFUNDED }),
@@ -556,8 +692,8 @@ describe('RefundsService', () => {
 
       expect(connection.transaction).not.toHaveBeenCalled();
       expect(refundModel.updateOne).toHaveBeenCalledWith(
-        { _id: REFUND_ID },
-        { status: RefundStatus.RECEIVED, $unset: { refundedAt: 1 } },
+        { _id: REFUND_ID, gatewayPendingAt: expect.any(Date) },
+        { $unset: { gatewayPendingAt: 1 } },
       );
     });
 

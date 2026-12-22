@@ -28,7 +28,10 @@ import {
   paymentOrderFilter,
 } from '../payments/schemas/payment.schema.js';
 import { PaymentMethod } from '../../common/enums/payment-method.enum.js';
-import { VnpayService } from '../../integrations/vnpay/vnpay.service.js';
+import {
+  VnpayRefundRejectedError,
+  VnpayService,
+} from '../../integrations/vnpay/vnpay.service.js';
 import {
   Product,
   ProductDocument,
@@ -52,6 +55,10 @@ const ORDER_STATUS_BY_REFUND: Record<
   [RefundStatus.RECEIVED]: OrderStatus.RETURN_RECEIVED,
   [RefundStatus.REFUNDED]: OrderStatus.REFUNDED,
 };
+
+// Trong khoảng này coi như request trước còn đang gọi VNPay. Phải dài hơn tổng
+// thời gian chờ của truy vấn và hoàn tiền (2 x 15 giây)
+export const GATEWAY_LOCK_MS = 60 * 1000;
 
 @Injectable()
 export class RefundsService implements OnModuleInit {
@@ -338,60 +345,7 @@ export class RefundsService implements OnModuleInit {
     const previousStatus = refund.status;
     const orderStatus = ORDER_STATUS_BY_REFUND[dto.status];
 
-    if (isVnpayRefund) {
-      // Không gọi VNPay trong transaction: transaction có thể chạy lại và gọi
-      // hoàn tiền 2 lần. Giành trạng thái refund trước (commit riêng) để làm
-      // khoá: request đồng thời thua ở đây và không gọi VNPay
-      const claimed = await this.claimRefund(id, previousStatus, dto);
-      let gatewayResponse: Record<string, unknown>;
-      try {
-        gatewayResponse = await this.vnpayService.refund({
-          orderCode: payment.orderCode,
-          // Hoàn toàn phần (vnp_TransactionType 02): VNPay đối chiếu với số tiền đã thanh toán
-          amount: payment.amount,
-          transactionNo: payment.transactionId!,
-          transactionDate: payment.vnpCreateDate!,
-          createdBy: 'admin',
-        });
-      } catch (error) {
-        // Trả lại trạng thái để admin có thể thử lại
-        await this.refundModel.updateOne(
-          { _id: id },
-          { status: previousStatus, $unset: { refundedAt: 1 } },
-        );
-        this.logger.error(
-          `Không hoàn được tiền VNPay cho đơn ${payment.orderCode}`,
-          error instanceof Error ? error.stack : String(error),
-        );
-        throw new BadGatewayException(
-          'Không thể hoàn tiền qua VNPay lúc này. Vui lòng thử lại',
-        );
-      }
-
-      let order: OrderDocument | null;
-      try {
-        order = await this.runInTransaction(async (session) => {
-          await this.refundModel.updateOne(
-            { _id: id },
-            { gatewayResponse },
-            ...sessionArgs(session),
-          );
-          return this.applyToOrder(refund.orderId, dto.status, session);
-        });
-      } catch (error) {
-        // Tiền đã hoàn nên không trả trạng thái refund về: thử lại sẽ hoàn 2 lần
-        this.logger.error(
-          `Đã hoàn tiền VNPay cho đơn ${payment.orderCode} nhưng không cập nhật được đơn hàng, cần xử lý thủ công. Phản hồi VNPay: ${JSON.stringify(gatewayResponse)}`,
-          error instanceof Error ? error.stack : String(error),
-        );
-        throw new InternalServerErrorException(
-          'Đã hoàn tiền qua VNPay nhưng chưa cập nhật được đơn hàng. Vui lòng liên hệ kỹ thuật để kiểm tra, không thực hiện hoàn tiền lại',
-        );
-      }
-      claimed.gatewayResponse = gatewayResponse;
-      await this.notifyOrder(order, orderStatus);
-      return claimed;
-    }
+    if (isVnpayRefund) return this.refundViaVnpay(refund, payment, dto);
 
     // Có transaction thì đổi trạng thái refund, cập nhật đơn, payment và hoàn
     // kho là một khối; thông báo gửi sau khi commit
@@ -402,6 +356,155 @@ export class RefundsService implements OnModuleInit {
     });
     await this.notifyOrder(order, orderStatus);
     return claimed;
+  }
+
+  /**
+   * Hoàn tiền qua VNPay, không bao giờ gửi yêu cầu hoàn thứ hai khi chưa biết
+   * kết quả của yêu cầu trước:
+   * - Ghi gatewayPendingAt (commit riêng) trước khi gọi VNPay. Giá trị này vừa là
+   *   khoá chống bấm đồng thời, vừa còn lại nếu timeout hoặc server sập.
+   * - Lần sau thấy gatewayPendingAt thì hỏi VNPay trước: đã hoàn thì chỉ cập nhật
+   *   đơn, chưa hoàn mới gửi lại, không rõ thì dừng.
+   * - Refund giữ RECEIVED tới khi VNPay xác nhận, nên khách không thấy "đã hoàn
+   *   tiền" khi chưa chắc.
+   * Không gọi VNPay trong transaction vì transaction có thể chạy lại.
+   */
+  private async refundViaVnpay(
+    refund: RefundDocument,
+    payment: PaymentDocument,
+    dto: UpdateRefundDto,
+  ) {
+    const pendingAt = refund.gatewayPendingAt;
+    const lock = new Date();
+    if (pendingAt && lock.getTime() - pendingAt.getTime() < GATEWAY_LOCK_MS) {
+      throw new BadRequestException(
+        'Yêu cầu hoàn tiền vừa được gửi sang VNPay. Vui lòng thử lại sau 1 phút',
+      );
+    }
+    const locked = await this.refundModel.findOneAndUpdate(
+      {
+        _id: refund._id,
+        status: refund.status,
+        // null khớp cả khi chưa có field
+        gatewayPendingAt: pendingAt ?? null,
+      },
+      { gatewayPendingAt: lock },
+      { returnDocument: 'after' },
+    );
+    if (!locked) {
+      throw new BadRequestException(
+        'Yêu cầu hoàn vừa được cập nhật. Vui lòng tải lại',
+      );
+    }
+
+    // Đã có phản hồi thành công từ lần trước (chỉ lỗi lúc cập nhật đơn)
+    let gatewayResponse = locked.gatewayResponse as
+      | Record<string, unknown>
+      | undefined;
+    if (!gatewayResponse) {
+      gatewayResponse = await this.requestVnpayRefund(
+        refund._id,
+        payment,
+        lock,
+        !!pendingAt,
+      );
+      // Lưu ngay, ngoài transaction: cập nhật đơn có lỗi thì vẫn biết đã hoàn.
+      // Lưu không được thì lần sau vẫn hỏi lại VNPay nhờ gatewayPendingAt
+      try {
+        await this.refundModel.updateOne(
+          { _id: refund._id },
+          { gatewayResponse },
+        );
+      } catch (error) {
+        this.logger.error(
+          `Không lưu được phản hồi hoàn tiền VNPay của đơn ${payment.orderCode}: ${JSON.stringify(gatewayResponse)}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+
+    try {
+      const { completed, order } = await this.runInTransaction(
+        async (session) => {
+          // Cập nhật đơn trước: không có transaction mà lỗi giữa chừng thì
+          // refund vẫn RECEIVED và admin bấm lại được
+          const order = await this.applyToOrder(
+            refund.orderId,
+            dto.status,
+            session,
+          );
+          const completed = await this.claimRefund(
+            String(refund._id),
+            refund.status,
+            dto,
+            session,
+          );
+          return { completed, order };
+        },
+      );
+      await this.notifyOrder(order, OrderStatus.REFUNDED);
+      return completed;
+    } catch (error) {
+      this.logger.error(
+        `Đã hoàn tiền VNPay cho đơn ${payment.orderCode} nhưng không cập nhật được đơn hàng. Phản hồi VNPay: ${JSON.stringify(gatewayResponse)}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw new InternalServerErrorException(
+        'Đã hoàn tiền qua VNPay nhưng chưa cập nhật được đơn hàng. Vui lòng bấm hoàn tiền lại sau 1 phút, hệ thống sẽ không hoàn lần hai',
+      );
+    }
+  }
+
+  /** Trả phản hồi khi VNPay đã nhận hoàn tiền; throw lỗi HTTP trong mọi trường hợp khác */
+  private async requestVnpayRefund(
+    refundId: Types.ObjectId,
+    payment: PaymentDocument,
+    lock: Date,
+    hasUnresolvedAttempt: boolean,
+  ): Promise<Record<string, unknown>> {
+    try {
+      if (hasUnresolvedAttempt) {
+        const { state, response } = await this.vnpayService.queryRefund(
+          payment.orderCode,
+          payment.vnpCreateDate!,
+        );
+        if (state === 'REFUNDED') return response;
+        if (state === 'UNKNOWN') {
+          throw new Error(
+            `Truy vấn VNPay không rõ kết quả: ${JSON.stringify(response)}`,
+          );
+        }
+      }
+      return await this.vnpayService.refund({
+        orderCode: payment.orderCode,
+        // Hoàn toàn phần (vnp_TransactionType 02): VNPay đối chiếu với số tiền đã thanh toán
+        amount: payment.amount,
+        transactionNo: payment.transactionId!,
+        transactionDate: payment.vnpCreateDate!,
+        createdBy: 'admin',
+      });
+    } catch (error) {
+      const rejected = error instanceof VnpayRefundRejectedError;
+      this.logger.error(
+        rejected
+          ? `Không hoàn được tiền VNPay cho đơn ${payment.orderCode}`
+          : `Chưa rõ kết quả hoàn tiền VNPay cho đơn ${payment.orderCode}, giữ lại để truy vấn`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      if (rejected) {
+        // Chắc chắn chưa hoàn: bỏ đánh dấu để admin thử lại ngay
+        await this.refundModel.updateOne(
+          { _id: refundId, gatewayPendingAt: lock },
+          { $unset: { gatewayPendingAt: 1 } },
+        );
+        throw new BadGatewayException(
+          'VNPay từ chối hoàn tiền. Vui lòng kiểm tra giao dịch trên cổng VNPay rồi thử lại',
+        );
+      }
+      throw new BadGatewayException(
+        'Chưa xác nhận được kết quả hoàn tiền từ VNPay. Vui lòng thử lại sau 1 phút, hệ thống sẽ kiểm tra với VNPay trước khi hoàn. Nếu vẫn lỗi, hãy kiểm tra trên cổng VNPay',
+      );
+    }
   }
 
   /**
@@ -419,7 +522,10 @@ export class RefundsService implements OnModuleInit {
       {
         status: dto.status,
         ...(dto.adminNote !== undefined && { adminNote: dto.adminNote }),
-        ...(dto.status === RefundStatus.REFUNDED && { refundedAt: new Date() }),
+        ...(dto.status === RefundStatus.REFUNDED && {
+          refundedAt: new Date(),
+          $unset: { gatewayPendingAt: 1 },
+        }),
       },
       { returnDocument: 'after', session },
     );

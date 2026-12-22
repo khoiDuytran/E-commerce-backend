@@ -16,6 +16,29 @@ export interface VnpayRefundInput {
   createdBy: string;
 }
 
+/**
+ * Chắc chắn VNPay không hoàn tiền: dữ liệu sai nên chưa gửi, hoặc VNPay từ chối
+ * rõ ràng. Mọi lỗi khác (timeout, mất mạng, phản hồi hỏng) đều phải coi là chưa
+ * biết kết quả, vì tiền có thể đã được hoàn.
+ */
+export class VnpayRefundRejectedError extends Error {}
+
+/** Kết quả hỏi VNPay: giao dịch đã có hoàn tiền chưa */
+export interface VnpayRefundQueryResult {
+  state: 'REFUNDED' | 'NOT_REFUNDED' | 'UNKNOWN';
+  response: Record<string, unknown>;
+}
+
+// Mã VNPay từ chối yêu cầu hoàn: 02 sai TmnCode, 03 sai định dạng, 91 không thấy
+// giao dịch, 95 giao dịch gốc không thành công, 97 sai chữ ký
+const REFUND_REJECTED_CODES = ['02', '03', '91', '95', '97'];
+// 00: đã nhận yêu cầu. 94: đã có yêu cầu hoàn trước đó và VNPay đang xử lý;
+// hệ thống luôn hoàn toàn phần nên yêu cầu trước đó cũng là của đơn này
+const REFUND_ACCEPTED_CODES = ['00', '94'];
+// Trạng thái giao dịch hoàn khi truy vấn: 00 thành công, 05 VNPay đang xử lý,
+// 06 đã gửi sang ngân hàng
+const REFUND_IN_PROGRESS_STATUSES = ['00', '05', '06'];
+
 @Injectable()
 export class VnpayService {
   constructor(private readonly configService: ConfigService) {}
@@ -70,13 +93,19 @@ export class VnpayService {
     );
   }
 
-  /** Hoàn toàn bộ giao dịch qua merchant API. Throw nếu VNPay không chấp nhận. */
+  /**
+   * Hoàn toàn bộ giao dịch qua merchant API.
+   * Throw VnpayRefundRejectedError khi chắc chắn không hoàn; lỗi khác nghĩa là
+   * chưa biết kết quả, phải gọi queryRefund trước khi hoàn lại.
+   */
   async refund(input: VnpayRefundInput): Promise<Record<string, unknown>> {
     if (!input.transactionNo) {
-      throw new Error('Thiếu mã giao dịch VNPay (vnp_TransactionNo)');
+      throw new VnpayRefundRejectedError(
+        'Thiếu mã giao dịch VNPay (vnp_TransactionNo)',
+      );
     }
     if (!/^\d{14}$/.test(input.transactionDate)) {
-      throw new Error(
+      throw new VnpayRefundRejectedError(
         `vnp_TransactionDate không hợp lệ: "${input.transactionDate}"`,
       );
     }
@@ -113,6 +142,100 @@ export class VnpayService {
       params.vnp_OrderInfo,
     ].join('|');
 
+    const result = await this.callMerchantApi({
+      ...params,
+      vnp_SecureHash: this.sign(signingData),
+    });
+    const code = String(result.vnp_ResponseCode);
+    if (REFUND_ACCEPTED_CODES.includes(code)) return result;
+
+    const message = `${code} ${String(result.vnp_Message ?? '')}`;
+    if (REFUND_REJECTED_CODES.includes(code)) {
+      throw new VnpayRefundRejectedError(`VNPay từ chối hoàn tiền: ${message}`);
+    }
+    throw new Error(`VNPay chưa xác nhận kết quả hoàn tiền: ${message}`);
+  }
+
+  /**
+   * Hỏi VNPay giao dịch đã được hoàn chưa (querydr). Chỉ kết luận khi phản hồi
+   * đúng chữ ký, đúng đơn và rõ nghĩa; còn lại trả UNKNOWN.
+   */
+  async queryRefund(
+    orderCode: string,
+    transactionDate: string,
+  ): Promise<VnpayRefundQueryResult> {
+    const params = {
+      vnp_RequestId: randomBytes(16).toString('hex'),
+      vnp_Version: '2.1.0',
+      vnp_Command: 'querydr',
+      vnp_TmnCode: this.requiredConfig('VNPAY_TMN_CODE'),
+      vnp_TxnRef: orderCode,
+      vnp_TransactionDate: transactionDate,
+      vnp_CreateDate: this.formatDate(new Date()),
+      vnp_IpAddr: this.configService.get<string>('VNPAY_IP_ADDR', '127.0.0.1'),
+      vnp_OrderInfo: `Truy van hoan tien don hang ${orderCode}`,
+    };
+    // Thứ tự khai báo ở trên cũng là thứ tự ký VNPay quy định cho querydr
+    const response = await this.callMerchantApi({
+      ...params,
+      vnp_SecureHash: this.sign(Object.values(params).join('|')),
+    });
+
+    const trusted =
+      this.verifyQueryResponse(response) &&
+      response.vnp_ResponseCode === '00' &&
+      response.vnp_TxnRef === orderCode;
+    if (!trusted) return { state: 'UNKNOWN', response };
+
+    const type = String(response.vnp_TransactionType);
+    const status = String(response.vnp_TransactionStatus);
+    // 02: hoàn toàn phần. Hoàn một phần (03) là do thao tác tay trên cổng VNPay
+    // nên để UNKNOWN cho admin tự kiểm tra
+    if (type === '02') {
+      if (REFUND_IN_PROGRESS_STATUSES.includes(status)) {
+        return { state: 'REFUNDED', response };
+      }
+      // 09: giao dịch hoàn bị từ chối
+      if (status === '09') return { state: 'NOT_REFUNDED', response };
+    }
+    // 01: vẫn chỉ có giao dịch thanh toán gốc
+    if (type === '01' && status === '00') {
+      return { state: 'NOT_REFUNDED', response };
+    }
+    return { state: 'UNKNOWN', response };
+  }
+
+  private verifyQueryResponse(response: Record<string, unknown>): boolean {
+    const signingData = [
+      'vnp_ResponseId',
+      'vnp_Command',
+      'vnp_ResponseCode',
+      'vnp_Message',
+      'vnp_TmnCode',
+      'vnp_TxnRef',
+      'vnp_Amount',
+      'vnp_BankCode',
+      'vnp_PayDate',
+      'vnp_TransactionNo',
+      'vnp_TransactionType',
+      'vnp_TransactionStatus',
+      'vnp_OrderInfo',
+      'vnp_PromotionCode',
+      'vnp_PromotionAmount',
+    ]
+      .map((field) => response[field] ?? '')
+      .join('|');
+    const expected = Buffer.from(this.sign(signingData), 'utf8');
+    const received = Buffer.from(String(response.vnp_SecureHash ?? ''), 'utf8');
+    return (
+      expected.length === received.length && timingSafeEqual(expected, received)
+    );
+  }
+
+  /** Gọi merchant API (hoàn tiền, truy vấn). Throw khi không có phản hồi JSON. */
+  private async callMerchantApi(
+    body: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
     const response = await fetch(
       this.configService.get<string>(
         'VNPAY_API_URL',
@@ -121,29 +244,19 @@ export class VnpayService {
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          ...params,
-          vnp_SecureHash: this.sign(signingData),
-        }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(15000),
       },
     );
     // VNPay có thể trả HTML khi lỗi hệ thống hoặc sai URL: giữ lại nội dung để biết lỗi gốc
     const text = await response.text();
-    let result: Record<string, unknown>;
     try {
-      result = JSON.parse(text) as Record<string, unknown>;
+      return JSON.parse(text) as Record<string, unknown>;
     } catch {
       throw new Error(
         `VNPay trả phản hồi không hợp lệ (HTTP ${response.status}): ${text.slice(0, 200)}`,
       );
     }
-    if (result.vnp_ResponseCode !== '00') {
-      throw new Error(
-        `VNPay từ chối hoàn tiền: ${String(result.vnp_ResponseCode)} ${String(result.vnp_Message ?? '')}`,
-      );
-    }
-    return result;
   }
 
   private buildPaymentParams(
