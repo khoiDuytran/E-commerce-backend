@@ -56,6 +56,22 @@ const ORDER_STATUS_BY_REFUND: Record<
   [RefundStatus.REFUNDED]: OrderStatus.REFUNDED,
 };
 
+// Các bước admin được quyết định ai chịu phí vận chuyển. Sang bước hoàn tiền thì
+// không đổi được nữa, vì số tiền có thể đã gửi sang VNPay
+const SHIPPING_DECISION_STATUSES: RefundStatus[] = [
+  RefundStatus.APPROVED,
+  RefundStatus.RECEIVED,
+];
+
+/** Khách trả hàng chỉ được hoàn phí vận chuyển khi lỗi do cửa hàng */
+const getRefundAmount = (
+  order: Pick<Order, 'total' | 'shippingFee'>,
+  refundShippingFee: boolean,
+) =>
+  refundShippingFee
+    ? order.total
+    : Math.max(order.total - (order.shippingFee ?? 0), 0);
+
 // Trong khoảng này coi như request trước còn đang gọi VNPay. Phải dài hơn tổng
 // thời gian chờ của truy vấn và hoàn tiền (2 x 15 giây)
 export const GATEWAY_LOCK_MS = 60 * 1000;
@@ -205,8 +221,8 @@ export class RefundsService implements OnModuleInit {
               userId,
               reason: dto.reason,
               description: dto.description,
-              // Khách trả hàng không được hoàn phí vận chuyển
-              refundAmount: Math.max(order.total - (order.shippingFee ?? 0), 0),
+              // Admin quyết định lại khi duyệt nếu lỗi do cửa hàng
+              refundAmount: getRefundAmount(order, false),
             },
           ],
           ...sessionArgs(session),
@@ -328,6 +344,15 @@ export class RefundsService implements OnModuleInit {
       );
     }
 
+    if (
+      dto.refundShippingFee !== undefined &&
+      !SHIPPING_DECISION_STATUSES.includes(dto.status)
+    ) {
+      throw new BadRequestException(
+        'Chỉ được chọn hoàn phí vận chuyển khi duyệt yêu cầu hoặc khi nhận hàng',
+      );
+    }
+
     // Kiểm tra đủ dữ liệu hoàn tiền VNPay trước khi chuyển trạng thái,
     // để không gửi request chắc chắn bị VNPay từ chối
     const payment =
@@ -352,13 +377,34 @@ export class RefundsService implements OnModuleInit {
 
     // Có transaction thì đổi trạng thái refund, cập nhật đơn, payment và hoàn
     // kho là một khối; thông báo gửi sau khi commit
+    const shippingDecision = await this.getShippingDecision(refund.orderId, dto);
     const { claimed, order } = await this.runInTransaction(async (session) => {
-      const claimed = await this.claimRefund(id, previousStatus, dto, session);
+      const claimed = await this.claimRefund(
+        id,
+        previousStatus,
+        dto,
+        session,
+        shippingDecision,
+      );
       const order = await this.applyToOrder(refund.orderId, dto.status, session);
       return { claimed, order };
     });
     await this.notifyOrder(order, orderStatus);
     return claimed;
+  }
+
+  /** Số tiền hoàn theo lựa chọn của admin; admin không chọn thì giữ nguyên */
+  private async getShippingDecision(
+    orderId: Types.ObjectId,
+    { refundShippingFee }: UpdateRefundDto,
+  ) {
+    if (refundShippingFee === undefined) return {};
+    const order = await this.orderModel.findById(orderId);
+    if (!order) throw new NotFoundException('Không tìm thấy đơn hàng');
+    return {
+      refundShippingFee,
+      refundAmount: getRefundAmount(order, refundShippingFee),
+    };
   }
 
   /**
@@ -524,12 +570,16 @@ export class RefundsService implements OnModuleInit {
     previousStatus: RefundStatus,
     dto: UpdateRefundDto,
     session?: ClientSession,
+    shippingDecision: Partial<
+      Pick<Refund, 'refundShippingFee' | 'refundAmount'>
+    > = {},
   ) {
     const claimed = await this.refundModel.findOneAndUpdate(
       { _id: id, status: previousStatus },
       {
         status: dto.status,
         ...(dto.adminNote !== undefined && { adminNote: dto.adminNote }),
+        ...shippingDecision,
         ...(dto.status === RefundStatus.REFUNDED && {
           refundedAt: new Date(),
           $unset: { gatewayPendingAt: 1 },

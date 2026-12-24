@@ -31,6 +31,10 @@ export class Refund {
   @Prop({ required: true, min: 0 })
   refundAmount: number;
 
+  // Lỗi do cửa hàng (giao sai, hàng hỏng) nên refundAmount gồm cả phí vận chuyển
+  @Prop({ default: false })
+  refundShippingFee: boolean;
+
   @Prop({ trim: true, maxlength: 500 })
   adminNote?: string;
 

@@ -244,6 +244,54 @@ describe('RefundsService', () => {
     expect(refund.refundAmount).toBe(100000);
   });
 
+  describe('hoàn phí vận chuyển khi lỗi do cửa hàng', () => {
+    beforeEach(() => {
+      orderModel.findById = vi
+        .fn()
+        .mockResolvedValue({ total: 130000, shippingFee: 30000 });
+      orderModel.findByIdAndUpdate.mockResolvedValue({ items: [] });
+    });
+
+    it.each([
+      [RefundStatus.REQUESTED, RefundStatus.APPROVED, true, 130000],
+      [RefundStatus.REQUESTED, RefundStatus.APPROVED, false, 100000],
+      // Kiểm hàng xong mới biết lỗi thuộc ai nên sửa lại được khi nhận hàng
+      [RefundStatus.APPROVED, RefundStatus.RECEIVED, true, 130000],
+      [RefundStatus.APPROVED, RefundStatus.RECEIVED, false, 100000],
+    ])(
+      '%s -> %s, chọn %s: hoàn %s',
+      async (from, status, refundShippingFee, refundAmount) => {
+        mockRefund(from);
+        await service.update(REFUND_ID, { status, refundShippingFee });
+        expect(refundModel.findOneAndUpdate).toHaveBeenCalledWith(
+          { _id: REFUND_ID, status: from },
+          { status, refundShippingFee, refundAmount },
+          expect.anything(),
+        );
+      },
+    );
+
+    it('không chọn thì giữ nguyên số tiền', async () => {
+      mockRefund(RefundStatus.APPROVED);
+      await service.update(REFUND_ID, { status: RefundStatus.RECEIVED });
+      expect(refundModel.findOneAndUpdate.mock.calls[0][1]).toEqual({
+        status: RefundStatus.RECEIVED,
+      });
+    });
+
+    it.each([
+      [RefundStatus.REQUESTED, RefundStatus.REJECTED],
+      [RefundStatus.RECEIVED, RefundStatus.REFUNDED],
+    ])('%s -> %s: không cho đổi số tiền', async (from, status) => {
+      mockRefund(from);
+      await expect(
+        service.update(REFUND_ID, { status, refundShippingFee: true }),
+      ).rejects.toThrow(BadRequestException);
+      expect(refundModel.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+    });
+  });
+
   it('VNPay từ chối rõ ràng: bỏ đánh dấu chờ, refund giữ RECEIVED để thử lại', async () => {
     mockRefund(RefundStatus.RECEIVED);
     paymentModel.findOne.mockResolvedValue(vnpayPayment());

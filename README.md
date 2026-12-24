@@ -263,11 +263,11 @@ File Cloudinary của banner phải đúng loại với `mediaType`, nếu khôn
 
 | Method  | Endpoint            | Mô tả                                  |
 | ------- | ------------------- | -------------------------------------- |
-| `POST`  | `/refunds`          | User tạo yêu cầu với đơn đã giao và đã thanh toán; số tiền hoàn không gồm phí vận chuyển |
+| `POST`  | `/refunds`          | User tạo yêu cầu với đơn đã giao và đã thanh toán; số tiền hoàn mặc định không gồm phí vận chuyển |
 | `GET`   | `/refunds`          | User xem danh sách yêu cầu của mình    |
 | `GET`   | `/refunds/admin/all` | Admin xem toàn bộ yêu cầu             |
 | `GET`   | `/refunds/:id`      | Xem chi tiết yêu cầu                   |
-| `PATCH` | `/refunds/:id`      | Admin chuyển trạng thái refund         |
+| `PATCH` | `/refunds/:id`      | Admin chuyển trạng thái refund. Gửi `refundShippingFee: true` khi duyệt hoặc nhận hàng để hoàn cả phí vận chuyển (lỗi do cửa hàng) |
 
 Kho được cộng lại khi refund sang `RECEIVED`. Khi sang `REFUNDED`, đơn VNPay được hoàn tiền qua merchant API; nếu VNPay từ chối, trạng thái giữ nguyên để admin thử lại.
 
