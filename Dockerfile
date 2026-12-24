@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Dùng Debian slim (glibc) giống CI để bcrypt có sẵn bản build
+# Dùng Debian slim (glibc) để bcrypt có sẵn bản build
 FROM node:24-bookworm-slim AS base
 WORKDIR /app
 
