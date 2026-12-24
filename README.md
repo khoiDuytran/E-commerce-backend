@@ -244,7 +244,7 @@ Khi `PATCH` chỉ gửi một trong hai giá bán / trước giảm, backend so 
 | `GET`  | `/shipping/config` | Public | Biểu phí: `defaultFee`, `freeShippingThreshold` (`null` là không miễn phí), `provinceRates` |
 | `PUT`  | `/shipping/config` | Admin  | Ghi đè toàn bộ biểu phí, gửi đủ ba field |
 
-Khi tạo đơn, server tính phí theo tỉnh/thành của địa chỉ giao; tỉnh không có phí riêng dùng `defaultFee`. Đơn có tiền hàng sau giảm giá từ `freeShippingThreshold` trở lên được miễn phí. Chưa cấu hình thì phí là 0.
+Khi tạo đơn, server tính phí theo tỉnh/thành của địa chỉ giao; tỉnh không có phí riêng dùng `defaultFee`. Địa chỉ cũ ghi tỉnh đã sáp nhập (ví dụ Hà Nam) được tính theo tỉnh mới (Ninh Bình). Đơn có tiền hàng sau giảm giá từ `freeShippingThreshold` trở lên được miễn phí. Chưa cấu hình thì phí là 0.
 
 ### Banner trang chủ
 

@@ -26,6 +26,28 @@ describe('calculateShippingFee', () => {
     expect(normalizeProvince('Thanh Hóa')).toBe('thanhhoa');
   });
 
+  it('địa chỉ ghi tỉnh đã sáp nhập dùng phí của tỉnh mới', () => {
+    const rates = {
+      ...config,
+      provinceRates: [
+        { province: 'Ninh Bình', fee: 25000 },
+        { province: 'Hồ Chí Minh', fee: 30000 },
+        { province: 'Huế', fee: 28000 },
+      ],
+    };
+    for (const [province, fee] of [
+      ['Hà Nam', 25000],
+      ['Ha Nam', 25000],
+      ['Tỉnh Nam Định', 25000],
+      ['Bà Rịa - Vũng Tàu', 30000],
+      ['Thừa Thiên - Huế', 28000],
+      // Tỉnh mới chưa có phí riêng thì vẫn dùng phí mặc định
+      ['Quảng Nam', 35000],
+    ] as const) {
+      expect(calculateShippingFee(rates, province, 0)).toBe(fee);
+    }
+  });
+
   it('miễn phí từ đúng mức cấu hình, null thì không miễn phí', () => {
     expect(calculateShippingFee(config, 'Hà Nội', 499999)).toBe(20000);
     expect(calculateShippingFee(config, 'Hà Nội', 500000)).toBe(0);
@@ -70,6 +92,10 @@ describe('ShippingService', () => {
       [
         { province: 'Hà Nội', fee: 1 },
         { province: 'TP. Hà Nội', fee: 2 },
+      ],
+      [
+        { province: 'Ninh Bình', fee: 1 },
+        { province: 'Hà Nam', fee: 2 },
       ],
       [{ province: '---', fee: 1 }],
     ]) {
