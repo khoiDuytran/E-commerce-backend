@@ -26,6 +26,7 @@ import { DashboardModule } from './modules/dashboard/dashboard.module.js';
 import { CloudinaryModule } from './modules/cloudinary/cloudinary.module.js';
 import { NotificationsModule } from './modules/notifications/notifications.module.js';
 import { BannersModule } from './modules/banners/banners.module.js';
+import { ReviewsModule } from './modules/reviews/reviews.module.js';
 import { ShippingModule } from './modules/shipping/shipping.module.js';
 import { RedisModule } from './core/redis/redis.module.js';
 import { CacheModule } from './core/cache/cache.module.js';
@@ -89,6 +90,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     NotificationsModule,
     BannersModule,
     ShippingModule,
+    ReviewsModule,
   ],
   controllers: [AppController],
   providers: [

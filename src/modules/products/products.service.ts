@@ -14,6 +14,7 @@ import {
   ProductVariant,
   ProductVariantDocument,
 } from '../product-variants/schemas/product-variant.schema.js';
+import { loadVariantSummaries } from '../product-variants/variant-summary.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
 import { Product, ProductDocument } from './schemas/product.schema.js';
@@ -149,7 +150,19 @@ export class ProductService {
       total: totalItems,
     };
 
-    if (!forAdmin) return { meta, results };
+    if (!forAdmin) {
+      const variants = await loadVariantSummaries(
+        this.variantModel,
+        results.map((product) => product._id),
+      );
+      return {
+        meta,
+        results: results.map((product) => ({
+          ...product,
+          variants: variants.get(String(product._id)) ?? [],
+        })),
+      };
+    }
 
     // Chỉ trang admin cần biết sản phẩm nào có biến thể
     const variantCounts = await this.countVariants(

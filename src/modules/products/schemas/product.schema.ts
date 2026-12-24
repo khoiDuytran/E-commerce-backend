@@ -54,6 +54,13 @@ export class Product {
   @Prop({ default: 0 })
   soldCount: number;
 
+  // Tính từ các đánh giá đang hiện (ReviewsService), admin không nhập tay
+  @Prop({ default: 0, min: 0, max: 5 })
+  ratingAverage: number;
+
+  @Prop({ default: 0, min: 0 })
+  ratingCount: number;
+
   @Prop({ required: true, min: 0, default: 0 })
   stock: number;
 

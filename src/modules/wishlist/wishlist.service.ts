@@ -2,6 +2,11 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { validateObjectIdHelper } from '../../helpers/utils.js';
+import {
+  ProductVariant,
+  ProductVariantDocument,
+} from '../product-variants/schemas/product-variant.schema.js';
+import { loadVariantSummaries } from '../product-variants/variant-summary.js';
 import { CreateWishlistDto } from './dto/create-wishlist.dto.js';
 import { UpdateWishlistDto } from './dto/update-wishlist.dto.js';
 import { Wishlist, WishlistDocument } from './schemas/wishlist.schema.js';
@@ -17,6 +22,8 @@ export class WishlistService {
     private readonly wishlistModel: Model<WishlistDocument>,
     @InjectModel(Product.name)
     private readonly productModel: Model<ProductDocument>,
+    @InjectModel(ProductVariant.name)
+    private readonly variantModel: Model<ProductVariantDocument>,
   ) {}
 
   private async getOrCreateWishlist(userId: string) {
@@ -36,11 +43,20 @@ export class WishlistService {
   async findByUser(userId: string) {
     const wishlist = await this.wishlistModel
       .findOne({ user: userId })
-      .populate('products');
+      .populate<{ products: (Product & { _id: Types.ObjectId })[] }>('products')
+      .lean();
+    const products = wishlist?.products ?? [];
+    const variants = await loadVariantSummaries(
+      this.variantModel,
+      products.map((product) => product._id),
+    );
 
     return {
       user: userId,
-      products: wishlist?.products ?? [],
+      products: products.map((product) => ({
+        ...product,
+        variants: variants.get(String(product._id)) ?? [],
+      })),
     };
   }
 

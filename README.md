@@ -143,6 +143,7 @@ Các thao tác tạo, sửa, xóa dữ liệu catalog yêu cầu role `ADMIN`, b
 - Coupon
 - Product variant
 - Banner trang chủ
+- Đánh giá sản phẩm của khách đã nhận hàng
 - Phí vận chuyển theo tỉnh/thành, miễn phí theo giá trị đơn
 - Quản lý user và thay đổi role
 
@@ -187,6 +188,8 @@ Giá của product và variant:
 | `costPrice` | **Giá nhập** (giá vốn, không bắt buộc), để admin tính lãi. Không bao giờ trả ra API public |
 
 Khi `PATCH` chỉ gửi một trong hai giá bán / trước giảm, backend so với giá còn lại đang lưu. Gửi `null` cho `originalPrice` hoặc `costPrice` để xoá.
+
+`GET /product` (danh sách public) và `GET /wishlist` trả kèm `variants` rút gọn của mỗi sản phẩm (`color`, `size`, `inStock`, tối đa 2 `images`, chỉ biến thể đang bán) để thẻ sản phẩm hiện nút màu và size.
 
 `costPrice` khai báo `select: false` nên mặc định không có trong mọi truy vấn (kể cả populate). Chỉ `GET /product/admin/all` và `GET /product-variants/admin/all` (role `ADMIN`) trả kèm giá nhập. API public cũng bỏ qua mọi điều kiện lọc hoặc sắp xếp theo `costPrice` để không dò ra được giá nhập.
 
@@ -236,6 +239,19 @@ Khi `PATCH` chỉ gửi một trong hai giá bán / trước giảm, backend so 
 | `POST`   | `/cloudinary/images` | Admin tải một ảnh lên (multipart, field `file`, tối đa 5MB, JPG/PNG/WEBP/AVIF)          |
 | `POST`   | `/cloudinary/videos/signature` | Admin lấy chữ ký để trình duyệt tải video thẳng lên Cloudinary (MP4/WEBM/MOV, chữ ký chỉ cho thư mục `e-commerce`) |
 | `DELETE` | `/cloudinary/images` | Admin xóa ảnh hoặc video theo `urls`; file còn được dùng ở sản phẩm, biến thể, đơn hàng, danh mục, banner hoặc người dùng sẽ giữ lại |
+
+### Đánh giá sản phẩm
+
+| Method  | Endpoint | Quyền | Mô tả |
+| ------- | -------- | ----- | ----- |
+| `GET`   | `/reviews/product/:productId` | Public | Đánh giá đang hiện của sản phẩm đang bán, kèm `summary` (điểm trung bình, số lượng, phân bố theo sao) |
+| `GET`   | `/reviews/me?products=id1,id2` | User | Đánh giá của chính mình cho các sản phẩm này |
+| `POST`  | `/reviews` | User | Gửi `product`, `rating` (1 đến 5), `comment`. Chỉ khách đã nhận sản phẩm, mỗi sản phẩm một lần |
+| `PATCH` | `/reviews` | User | Sửa đánh giá của mình theo `_id` |
+| `GET`   | `/reviews/admin/all` | Admin | Danh sách, lọc theo `rating`, `isHidden`, khoảng ngày; `search` theo tên sản phẩm |
+| `PATCH` | `/reviews/:id/visibility` | Admin | Ẩn hoặc hiện: `isHidden` |
+
+`ratingAverage` và `ratingCount` của sản phẩm được tính lại sau mỗi lần thêm, sửa, ẩn hoặc hiện đánh giá.
 
 ### Phí vận chuyển
 

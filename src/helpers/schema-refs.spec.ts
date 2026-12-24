@@ -9,6 +9,7 @@ import { ProductVariantSchema } from '../modules/product-variants/schemas/produc
 import { ProductSchema } from '../modules/products/schemas/product.schema.js';
 import { RefreshTokenSchema } from '../modules/refresh-tokens/schemas/refresh-token.schema.js';
 import { RefundSchema } from '../modules/refunds/schemas/refund.schema.js';
+import { ReviewSchema } from '../modules/reviews/schemas/review.schema.js';
 import { WishlistSchema } from '../modules/wishlist/schemas/wishlist.schema.js';
 
 // Khai báo `type: Types.ObjectId` trong @Prop bị Nest hiểu là Mixed, Mongoose
@@ -31,6 +32,9 @@ const refPaths: [string, string, mongoose.Schema][] = [
   ['RefreshToken', 'userId', RefreshTokenSchema],
   ['Refund', 'orderId', RefundSchema],
   ['Refund', 'userId', RefundSchema],
+  ['Review', 'product', ReviewSchema],
+  ['Review', 'user', ReviewSchema],
+  ['Review', 'order', ReviewSchema],
   ['Wishlist', 'products', WishlistSchema],
 ];
 
