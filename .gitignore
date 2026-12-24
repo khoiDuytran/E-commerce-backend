@@ -58,3 +58,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # File cache của tsc incremental, sinh lại mỗi lần build
 *.tsbuildinfo
+
+# Script cào và nhập dữ liệu mẫu, chỉ dùng trên máy phát triển
+/scripts/sample-*.mjs
