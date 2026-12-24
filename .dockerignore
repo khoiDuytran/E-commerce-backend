@@ -1,0 +1,16 @@
+# Bí mật không được vào image, cấu hình truyền lúc chạy
+.env
+.env.*
+node_modules
+dist
+coverage
+# Cache tsc cũ làm nest build bỏ qua việc sinh file
+*.tsbuildinfo
+.git
+.github
+.vscode
+*.log
+*.md
+Dockerfile
+docker-compose.yml
+.dockerignore

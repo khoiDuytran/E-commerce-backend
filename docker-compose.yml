@@ -1,0 +1,68 @@
+# Chạy backend kèm MongoDB và Redis:  docker compose up -d --build
+# Xem log:                docker compose logs -f backend
+# Dừng (giữ dữ liệu):     docker compose down
+#
+# Cần có sẵn file .env cạnh file này (mẫu: .env.example). Cổng 8088 trên máy bận thì đặt biến BACKEND_PORT.
+#
+# Database trong Docker tách riêng với MongoDB trên máy. Chép dữ liệu từ máy sang
+# (--drop ghi đè collection trùng tên trong Docker, database trên máy chỉ bị đọc):
+#   docker compose exec mongo sh -c "mongodump --uri=mongodb://host.docker.internal:27017 --db=e-commerce --archive | mongorestore --archive --drop"
+name: e-commerce-backend
+
+services:
+  mongo:
+    image: mongo:8.0
+    # Replica set 1 node: đơn hàng, thanh toán và hoàn tiền cần transaction
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    restart: unless-stopped
+    # Không publish cổng: Mongo và Redis không đặt mật khẩu, chỉ dùng trong mạng nội bộ
+    volumes:
+      - mongo-data:/data/db
+      - mongo-config:/data/configdb
+    healthcheck:
+      # Lần chạy đầu tự khởi tạo replica set, chỉ healthy khi đã là primary
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "let s; try { s = rs.status().myState } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }) } quit(s === 1 ? 0 : 1)"
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    # noeviction: hàng đợi mail (BullMQ) không được mất key
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    # Ghi đè các giá trị trong .env vốn dành cho chạy trực tiếp trên máy
+    environment:
+      PORT: "8088"
+      MONGODB_URI: mongodb://mongo:27017/e-commerce?replicaSet=rs0
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "${BACKEND_PORT:-8088}:8088"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  mongo-data:
+  mongo-config:
+  redis-data:
