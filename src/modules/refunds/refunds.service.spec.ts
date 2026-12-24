@@ -28,6 +28,7 @@ describe('RefundsService', () => {
     refundModel.findById.mockResolvedValue({
       _id: REFUND_ID,
       orderId: 'order-1',
+      refundAmount: 100000,
       status,
     });
     refundModel.findOneAndUpdate.mockResolvedValue({
@@ -181,6 +182,7 @@ describe('RefundsService', () => {
     expect(vnpayService.refund).toHaveBeenCalledWith({
       orderCode: 'ORD-1',
       amount: 100000,
+      isPartial: false,
       transactionNo: 'TXN-1',
       transactionDate: '20260101115500',
       createdBy: 'admin',
@@ -189,6 +191,57 @@ describe('RefundsService', () => {
       status: OrderStatus.REFUNDED,
       paymentStatus: PaymentStatus.REFUNDED,
     });
+  });
+
+  it('đơn có phí vận chuyển: chỉ hoàn một phần qua VNPay', async () => {
+    mockRefund(RefundStatus.RECEIVED);
+    paymentModel.findOne.mockResolvedValue(vnpayPayment({ amount: 130000 }));
+
+    await service.update(REFUND_ID, { status: RefundStatus.REFUNDED });
+
+    expect(vnpayService.refund).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 100000, isPartial: true }),
+    );
+  });
+
+  it('không còn tiền hàng để hoàn thì không gọi VNPay, vẫn đóng yêu cầu', async () => {
+    const doc = {
+      _id: REFUND_ID,
+      orderId: 'order-1',
+      refundAmount: 0,
+      status: RefundStatus.RECEIVED,
+    };
+    refundModel.findById.mockResolvedValue(doc);
+    refundModel.findOneAndUpdate.mockResolvedValue(doc);
+    paymentModel.findOne.mockResolvedValue(vnpayPayment({ amount: 20000 }));
+
+    await service.update(REFUND_ID, { status: RefundStatus.REFUNDED });
+
+    expect(vnpayService.refund).not.toHaveBeenCalled();
+    expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith('order-1', {
+      status: OrderStatus.REFUNDED,
+      paymentStatus: PaymentStatus.REFUNDED,
+    });
+  });
+
+  it('tạo yêu cầu hoàn không gồm phí vận chuyển', async () => {
+    orderModel.findOne.mockResolvedValue({
+      _id: 'order-1',
+      orderCode: 'ORD-1',
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+      shippingFee: 30000,
+      total: 130000,
+    });
+    orderModel.findOneAndUpdate = vi.fn().mockResolvedValue({});
+    refundModel.create.mockImplementation(async (docs: unknown[]) => docs);
+
+    const refund = await service.create(USER_ID, {
+      orderCode: 'ORD-1',
+      reason: 'x',
+    } as any);
+
+    expect(refund.refundAmount).toBe(100000);
   });
 
   it('VNPay từ chối rõ ràng: bỏ đánh dấu chờ, refund giữ RECEIVED để thử lại', async () => {
@@ -215,6 +268,7 @@ describe('RefundsService', () => {
       const doc = {
         _id: REFUND_ID,
         orderId: 'order-1',
+        refundAmount: 100000,
         status: RefundStatus.RECEIVED,
         gatewayPendingAt,
         ...extra,
@@ -247,6 +301,24 @@ describe('RefundsService', () => {
       expect(orderModel.findByIdAndUpdate).not.toHaveBeenCalled();
     });
 
+    it('hoàn một phần: truy vấn kèm số tiền để đối chiếu', async () => {
+      mockPending(GATEWAY_LOCK_MS + 1000);
+      paymentModel.findOne.mockResolvedValue(vnpayPayment({ amount: 130000 }));
+      vnpayService.queryRefund.mockResolvedValue({
+        state: 'REFUNDED',
+        response: {},
+      });
+
+      await refundAgain();
+
+      expect(vnpayService.queryRefund).toHaveBeenCalledWith(
+        'ORD-1',
+        '20260101115500',
+        { refundAmount: 100000, paidAmount: 130000 },
+      );
+      expect(vnpayService.refund).not.toHaveBeenCalled();
+    });
+
     it('bấm lại, VNPay báo đã hoàn: chỉ cập nhật đơn, không gửi hoàn lần hai', async () => {
       const pendingAt = mockPending(GATEWAY_LOCK_MS + 1000);
       const response = { vnp_TransactionType: '02' };
@@ -265,6 +337,7 @@ describe('RefundsService', () => {
       expect(vnpayService.queryRefund).toHaveBeenCalledWith(
         'ORD-1',
         '20260101115500',
+        undefined,
       );
       expect(vnpayService.refund).not.toHaveBeenCalled();
       expect(orderModel.findByIdAndUpdate).toHaveBeenCalledWith('order-1', {

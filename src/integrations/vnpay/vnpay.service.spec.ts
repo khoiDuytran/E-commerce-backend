@@ -52,10 +52,11 @@ describe('VnpayService hoàn tiền', () => {
   };
   afterEach(() => vi.unstubAllGlobals());
 
-  const refund = () =>
+  const refund = (isPartial = false) =>
     service.refund({
       orderCode: 'ORD-1',
       amount: 84999,
+      isPartial,
       transactionNo: 'TXN-1',
       transactionDate: '20260101120000',
       createdBy: 'admin',
@@ -65,6 +66,43 @@ describe('VnpayService hoàn tiền', () => {
   it.each(['00', '94'])('mã %s: VNPay đã nhận hoàn tiền', async (code) => {
     mockFetch(JSON.stringify({ vnp_ResponseCode: code }));
     await expect(refund()).resolves.toEqual({ vnp_ResponseCode: code });
+  });
+
+  it.each([
+    [false, '02'],
+    [true, '03'],
+  ])('hoàn một phần = %s thì gửi và ký loại %s', async (isPartial, type) => {
+    const fetchMock = mockFetch(JSON.stringify({ vnp_ResponseCode: '00' }));
+    await refund(isPartial);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.vnp_TransactionType).toBe(type);
+    expect(body.vnp_Amount).toBe('8499900');
+    expect(body.vnp_SecureHash).toBe(
+      hmac(
+        [
+          body.vnp_RequestId,
+          '2.1.0',
+          'refund',
+          'TESTCODE',
+          type,
+          'ORD-1',
+          '8499900',
+          'TXN-1',
+          '20260101120000',
+          'admin',
+          body.vnp_CreateDate,
+          body.vnp_IpAddr,
+          body.vnp_OrderInfo,
+        ].join('|'),
+      ),
+    );
+  });
+
+  it('hoàn một phần gặp mã 94: chưa rõ kết quả, phải truy vấn lại', async () => {
+    mockFetch(JSON.stringify({ vnp_ResponseCode: '94' }));
+    const error = await refund(true).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(VnpayRefundRejectedError);
   });
 
   it.each(['02', '03', '91', '95', '97'])(
@@ -160,6 +198,34 @@ describe('VnpayService hoàn tiền', () => {
       );
       expect((await query()).state).toBe(state);
     });
+
+    it.each([
+      // answer() trả vnp_Amount = 84999
+      ['03', '05', 84999, 99999, 'REFUNDED'],
+      ['03', '05', 50000, 84999, 'REFUNDED'],
+      ['03', '09', 50000, 84999, 'NOT_REFUNDED'],
+      ['03', '05', 50000, 60000, 'UNKNOWN'],
+      ['02', '00', 50000, 84999, 'REFUNDED'],
+      ['01', '00', 50000, 84999, 'NOT_REFUNDED'],
+    ])(
+      'hoàn một phần: loại %s, trạng thái %s, hoàn %s trên %s: %s',
+      async (type, status, refundAmount, paidAmount, state) => {
+        mockFetch(
+          JSON.stringify(
+            answer({
+              vnp_TransactionType: type,
+              vnp_TransactionStatus: status,
+            }),
+          ),
+        );
+        const result = await service.queryRefund(
+          'ORD-1',
+          '20260101120000',
+          { refundAmount, paidAmount },
+        );
+        expect(result.state).toBe(state);
+      },
+    );
 
     it('sai chữ ký, sai đơn hoặc VNPay báo lỗi thì không kết luận', async () => {
       const forged = { ...answer(), vnp_TransactionType: '01' };

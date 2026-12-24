@@ -205,7 +205,8 @@ export class RefundsService implements OnModuleInit {
               userId,
               reason: dto.reason,
               description: dto.description,
-              refundAmount: order.total,
+              // Khách trả hàng không được hoàn phí vận chuyển
+              refundAmount: Math.max(order.total - (order.shippingFee ?? 0), 0),
             },
           ],
           ...sessionArgs(session),
@@ -335,7 +336,9 @@ export class RefundsService implements OnModuleInit {
         : null;
     const isVnpayRefund =
       payment?.paymentMethod === PaymentMethod.VNPAY &&
-      payment.status === PaymentTransactionStatus.SUCCESS;
+      payment.status === PaymentTransactionStatus.SUCCESS &&
+      // Mã giảm hết tiền hàng, khách chỉ trả phí vận chuyển: không có gì để hoàn
+      refund.refundAmount > 0;
     if (isVnpayRefund && (!payment.transactionId || !payment.vnpCreateDate)) {
       throw new BadRequestException(
         'Giao dịch VNPay thiếu mã giao dịch hoặc thời gian tạo giao dịch nên không thể hoàn tiền tự động. Vui lòng hoàn tiền thủ công trên cổng VNPay',
@@ -403,7 +406,7 @@ export class RefundsService implements OnModuleInit {
       | undefined;
     if (!gatewayResponse) {
       gatewayResponse = await this.requestVnpayRefund(
-        refund._id,
+        refund,
         payment,
         lock,
         !!pendingAt,
@@ -457,16 +460,21 @@ export class RefundsService implements OnModuleInit {
 
   /** Trả phản hồi khi VNPay đã nhận hoàn tiền; throw lỗi HTTP trong mọi trường hợp khác */
   private async requestVnpayRefund(
-    refundId: Types.ObjectId,
+    refund: RefundDocument,
     payment: PaymentDocument,
     lock: Date,
     hasUnresolvedAttempt: boolean,
   ): Promise<Record<string, unknown>> {
+    // Yêu cầu hoàn đủ số đã thanh toán (đơn không có phí vận chuyển) là hoàn toàn phần
+    const isPartial = refund.refundAmount < payment.amount;
     try {
       if (hasUnresolvedAttempt) {
         const { state, response } = await this.vnpayService.queryRefund(
           payment.orderCode,
           payment.vnpCreateDate!,
+          isPartial
+            ? { refundAmount: refund.refundAmount, paidAmount: payment.amount }
+            : undefined,
         );
         if (state === 'REFUNDED') return response;
         if (state === 'UNKNOWN') {
@@ -477,8 +485,8 @@ export class RefundsService implements OnModuleInit {
       }
       return await this.vnpayService.refund({
         orderCode: payment.orderCode,
-        // Hoàn toàn phần (vnp_TransactionType 02): VNPay đối chiếu với số tiền đã thanh toán
-        amount: payment.amount,
+        amount: refund.refundAmount,
+        isPartial,
         transactionNo: payment.transactionId!,
         transactionDate: payment.vnpCreateDate!,
         createdBy: 'admin',
@@ -494,7 +502,7 @@ export class RefundsService implements OnModuleInit {
       if (rejected) {
         // Chắc chắn chưa hoàn: bỏ đánh dấu để admin thử lại ngay
         await this.refundModel.updateOne(
-          { _id: refundId, gatewayPendingAt: lock },
+          { _id: refund._id, gatewayPendingAt: lock },
           { $unset: { gatewayPendingAt: 1 } },
         );
         throw new BadGatewayException(

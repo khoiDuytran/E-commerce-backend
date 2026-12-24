@@ -263,7 +263,7 @@ File Cloudinary của banner phải đúng loại với `mediaType`, nếu khôn
 
 | Method  | Endpoint            | Mô tả                                  |
 | ------- | ------------------- | -------------------------------------- |
-| `POST`  | `/refunds`          | User tạo yêu cầu với đơn đã giao và đã thanh toán |
+| `POST`  | `/refunds`          | User tạo yêu cầu với đơn đã giao và đã thanh toán; số tiền hoàn không gồm phí vận chuyển |
 | `GET`   | `/refunds`          | User xem danh sách yêu cầu của mình    |
 | `GET`   | `/refunds/admin/all` | Admin xem toàn bộ yêu cầu             |
 | `GET`   | `/refunds/:id`      | Xem chi tiết yêu cầu                   |

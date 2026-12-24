@@ -11,6 +11,7 @@ export interface VnpayPaymentInfo {
 export interface VnpayRefundInput {
   orderCode: string;
   amount: number;
+  isPartial: boolean; // hoàn ít hơn số tiền đã thanh toán
   transactionNo: string;
   transactionDate: string; // vnp_CreateDate của request pay gốc (không phải vnp_PayDate)
   createdBy: string;
@@ -32,9 +33,12 @@ export interface VnpayRefundQueryResult {
 // Mã VNPay từ chối yêu cầu hoàn: 02 sai TmnCode, 03 sai định dạng, 91 không thấy
 // giao dịch, 95 giao dịch gốc không thành công, 97 sai chữ ký
 const REFUND_REJECTED_CODES = ['02', '03', '91', '95', '97'];
-// 00: đã nhận yêu cầu. 94: đã có yêu cầu hoàn trước đó và VNPay đang xử lý;
-// hệ thống luôn hoàn toàn phần nên yêu cầu trước đó cũng là của đơn này
-const REFUND_ACCEPTED_CODES = ['00', '94'];
+// 00: đã nhận yêu cầu
+const REFUND_ACCEPTED_CODE = '00';
+// 94: đã có yêu cầu hoàn trước đó và VNPay đang xử lý. Hoàn toàn phần thì yêu cầu
+// trước cũng trả đủ tiền nên coi là đã nhận. Hoàn một phần thì chưa chắc cùng số
+// tiền (có thể do thao tác tay trên cổng VNPay) nên phải truy vấn lại
+const REFUND_DUPLICATE_CODE = '94';
 // Trạng thái giao dịch hoàn khi truy vấn: 00 thành công, 05 VNPay đang xử lý,
 // 06 đã gửi sang ngân hàng
 const REFUND_IN_PROGRESS_STATUSES = ['00', '05', '06'];
@@ -94,7 +98,7 @@ export class VnpayService {
   }
 
   /**
-   * Hoàn toàn bộ giao dịch qua merchant API.
+   * Hoàn toàn bộ hoặc một phần giao dịch qua merchant API.
    * Throw VnpayRefundRejectedError khi chắc chắn không hoàn; lỗi khác nghĩa là
    * chưa biết kết quả, phải gọi queryRefund trước khi hoàn lại.
    */
@@ -115,7 +119,7 @@ export class VnpayService {
       vnp_Version: '2.1.0',
       vnp_Command: 'refund',
       vnp_TmnCode: this.requiredConfig('VNPAY_TMN_CODE'),
-      vnp_TransactionType: '02', // 02: hoàn toàn phần
+      vnp_TransactionType: input.isPartial ? '03' : '02', // 02: toàn phần, 03: một phần
       vnp_TxnRef: input.orderCode,
       vnp_Amount: String(Math.round(input.amount * 100)),
       vnp_TransactionNo: input.transactionNo,
@@ -147,7 +151,12 @@ export class VnpayService {
       vnp_SecureHash: this.sign(signingData),
     });
     const code = String(result.vnp_ResponseCode);
-    if (REFUND_ACCEPTED_CODES.includes(code)) return result;
+    if (
+      code === REFUND_ACCEPTED_CODE ||
+      (code === REFUND_DUPLICATE_CODE && !input.isPartial)
+    ) {
+      return result;
+    }
 
     const message = `${code} ${String(result.vnp_Message ?? '')}`;
     if (REFUND_REJECTED_CODES.includes(code)) {
@@ -159,10 +168,13 @@ export class VnpayService {
   /**
    * Hỏi VNPay giao dịch đã được hoàn chưa (querydr). Chỉ kết luận khi phản hồi
    * đúng chữ ký, đúng đơn và rõ nghĩa; còn lại trả UNKNOWN.
+   * Chỉ truyền partial khi hệ thống đã gửi một yêu cầu hoàn một phần chưa rõ kết
+   * quả; bỏ trống khi yêu cầu đó là hoàn toàn phần.
    */
   async queryRefund(
     orderCode: string,
     transactionDate: string,
+    partial?: { refundAmount: number; paidAmount: number },
   ): Promise<VnpayRefundQueryResult> {
     const params = {
       vnp_RequestId: randomBytes(16).toString('hex'),
@@ -189,9 +201,18 @@ export class VnpayService {
 
     const type = String(response.vnp_TransactionType);
     const status = String(response.vnp_TransactionStatus);
-    // 02: hoàn toàn phần. Hoàn một phần (03) là do thao tác tay trên cổng VNPay
-    // nên để UNKNOWN cho admin tự kiểm tra
-    if (type === '02') {
+    // 02: hoàn toàn phần, khách đã nhận lại đủ tiền nên không được hoàn thêm.
+    // 03: hoàn một phần. Tài liệu VNPay ghi vnp_Amount của querydr là số tiền thanh
+    // toán gốc, nên nhận cả số gốc lẫn số đã yêu cầu hoàn. Số khác, hoặc hệ thống
+    // không yêu cầu hoàn một phần, là do thao tác tay trên cổng VNPay: để UNKNOWN
+    const isOurPartialRefund =
+      type === '03' &&
+      partial !== undefined &&
+      [partial.refundAmount, partial.paidAmount].some(
+        (amount) =>
+          String(response.vnp_Amount) === String(Math.round(amount * 100)),
+      );
+    if (type === '02' || isOurPartialRefund) {
       if (REFUND_IN_PROGRESS_STATUSES.includes(status)) {
         return { state: 'REFUNDED', response };
       }
