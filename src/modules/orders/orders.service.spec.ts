@@ -35,6 +35,7 @@ describe('OrdersService', () => {
   let service: OrdersService;
 
   let notificationsService: any;
+  let shippingService: any;
 
   beforeEach(() => {
     notificationsService = {
@@ -45,6 +46,7 @@ describe('OrdersService', () => {
       notifyAdminsRefundRequested: vi.fn().mockResolvedValue(undefined),
       notifyAdminsManualRefund: vi.fn().mockResolvedValue(undefined),
     };
+    shippingService = { calculateFee: vi.fn().mockResolvedValue(0) };
     orderModel = {
       findById: vi.fn(),
       findOneAndUpdate: vi.fn(),
@@ -97,6 +99,7 @@ describe('OrdersService', () => {
       {} as any,
       paymentsService,
       notificationsService,
+      shippingService,
     );
   });
 
@@ -250,6 +253,46 @@ describe('OrdersService', () => {
       expect(notificationsService.notifyOrderStatus).toHaveBeenCalledWith(
         order,
       );
+    });
+
+    it('tính phí vận chuyển theo tỉnh và tiền hàng sau giảm giá', async () => {
+      shippingService.calculateFee.mockResolvedValue(30000);
+      couponModel.findOne.mockResolvedValue({
+        discountType: DiscountType.PERCENT,
+        discountValue: 15,
+      });
+
+      const { order } = await service.create(
+        USER_ID,
+        createDto({ coupon: COUPON_ID }),
+      );
+
+      expect(shippingService.calculateFee).toHaveBeenCalledWith('P', 84999);
+      expect(order.shippingFee).toBe(30000);
+      expect(order.total).toBe(114999);
+    });
+
+    it('mã giảm lớn hơn tiền hàng không trừ vào phí vận chuyển', async () => {
+      shippingService.calculateFee.mockResolvedValue(30000);
+      couponModel.findOne.mockResolvedValue({
+        discountType: DiscountType.FIXED,
+        discountValue: 500000,
+      });
+
+      const { order } = await service.create(
+        USER_ID,
+        createDto({ coupon: COUPON_ID }),
+      );
+
+      expect(order.discount).toBe(99999);
+      expect(order.total).toBe(30000);
+    });
+
+    it('không đọc được phí vận chuyển thì không ghi gì', async () => {
+      shippingService.calculateFee.mockRejectedValue(new Error('db'));
+      await expect(service.create(USER_ID, createDto())).rejects.toThrow('db');
+      expect(productModel.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(orderModel.create).not.toHaveBeenCalled();
     });
 
     it('stores the payment method on the order', async () => {
@@ -432,6 +475,7 @@ describe('OrdersService', () => {
           {} as any,
           paymentsService,
           notificationsService,
+          shippingService,
           connection,
         );
         await txService.onModuleInit();
@@ -1008,6 +1052,7 @@ describe('OrdersService', () => {
         {} as any,
         paymentsService,
         notificationsService,
+        shippingService,
         connection,
       );
       await txService.onModuleInit();

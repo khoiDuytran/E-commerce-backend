@@ -143,6 +143,7 @@ Các thao tác tạo, sửa, xóa dữ liệu catalog yêu cầu role `ADMIN`, b
 - Coupon
 - Product variant
 - Banner trang chủ
+- Phí vận chuyển theo tỉnh/thành, miễn phí theo giá trị đơn
 - Quản lý user và thay đổi role
 
 User thường chỉ được cập nhật thông tin của chính mình.
@@ -235,6 +236,15 @@ Khi `PATCH` chỉ gửi một trong hai giá bán / trước giảm, backend so 
 | `POST`   | `/cloudinary/images` | Admin tải một ảnh lên (multipart, field `file`, tối đa 5MB, JPG/PNG/WEBP/AVIF)          |
 | `POST`   | `/cloudinary/videos/signature` | Admin lấy chữ ký để trình duyệt tải video thẳng lên Cloudinary (MP4/WEBM/MOV, chữ ký chỉ cho thư mục `e-commerce`) |
 | `DELETE` | `/cloudinary/images` | Admin xóa ảnh hoặc video theo `urls`; file còn được dùng ở sản phẩm, biến thể, đơn hàng, danh mục, banner hoặc người dùng sẽ giữ lại |
+
+### Phí vận chuyển
+
+| Method | Endpoint | Quyền | Mô tả |
+| ------ | -------- | ----- | ----- |
+| `GET`  | `/shipping/config` | Public | Biểu phí: `defaultFee`, `freeShippingThreshold` (`null` là không miễn phí), `provinceRates` |
+| `PUT`  | `/shipping/config` | Admin  | Ghi đè toàn bộ biểu phí, gửi đủ ba field |
+
+Khi tạo đơn, server tính phí theo tỉnh/thành của địa chỉ giao; tỉnh không có phí riêng dùng `defaultFee`. Đơn có tiền hàng sau giảm giá từ `freeShippingThreshold` trở lên được miễn phí. Chưa cấu hình thì phí là 0.
 
 ### Banner trang chủ
 

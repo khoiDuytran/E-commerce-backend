@@ -33,6 +33,7 @@ const hideItemCosts = (order: OrderDocument) => {
     items: plain.items.map(({ costPrice: _cost, ...item }) => item),
   };
 };
+import { ShippingService } from '../shipping/shipping.service.js';
 import { AddressesService } from '../addresses/addresses.service.js';
 import { Coupon, CouponDocument } from '../coupons/schemas/coupon.schema.js';
 import {
@@ -153,6 +154,7 @@ export class OrdersService implements OnModuleInit {
     private readonly addressesService: AddressesService,
     private readonly paymentsService: PaymentsService,
     private readonly notificationsService: NotificationsService,
+    private readonly shippingService: ShippingService,
     @InjectConnection() private readonly connection?: Connection,
   ) {}
 
@@ -479,8 +481,6 @@ export class OrdersService implements OnModuleInit {
     }
 
     let discount = 0;
-    // TODO: tính shippingFee dựa trên snapshotShippingAddress/tổng khối lượng đơn — hiện đang hardcode 0
-    const shippingFee = 0;
 
     if (coupon) {
       validateObjectIdHelper(coupon);
@@ -516,8 +516,14 @@ export class OrdersService implements OnModuleInit {
     }
 
     // VND không có phần lẻ; số tiền lưu phải khớp với số tiền gửi sang cổng thanh toán
-    discount = Math.round(discount);
-    const total = Math.max(Math.round(subtotal - discount + shippingFee), 0);
+    // Mã giảm cố định có thể lớn hơn tiền hàng; phần dư không được trừ vào phí vận chuyển
+    discount = Math.min(Math.round(discount), subtotal);
+    const goodsTotal = subtotal - discount;
+    const shippingFee = await this.shippingService.calculateFee(
+      snapshotShippingAddress.province,
+      goodsTotal,
+    );
+    const total = Math.round(goodsTotal + shippingFee);
 
     const writeInput: OrderWriteInput = {
       userId,

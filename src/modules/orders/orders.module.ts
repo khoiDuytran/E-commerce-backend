@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { NotificationsModule } from '../notifications/notifications.module.js';
+import { ShippingModule } from '../shipping/shipping.module.js';
 import { AddressesModule } from '../addresses/addresses.module.js';
 import { Coupon, CouponSchema } from '../coupons/schemas/coupon.schema.js';
 import { Product, ProductSchema } from '../products/schemas/product.schema.js';
@@ -21,6 +22,7 @@ import { Cart, CartSchema } from '../carts/schemas/cart.schema.js';
     NotificationsModule,
     PaymentsModule,
     AddressesModule,
+    ShippingModule,
     MongooseModule.forFeature([
       { name: Order.name, schema: OrderSchema },
       { name: Payment.name, schema: PaymentSchema },
